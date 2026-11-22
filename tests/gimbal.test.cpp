@@ -36,6 +36,19 @@ int main(){
     }
   }
   expect(!buildUprightMount(gravity,mount,NAN)&&!buildUprightMount(gravity,mount,181),"invalid mounting yaw is rejected");
+  const float upright[3]={0,0,1};
+  const float tilts[4][3]={{-.259f,0,.966f},{.309f,0,.951f},{0,-.342f,.940f},{0,.208f,.978f}};
+  float tiltAxes[4][3],outward[3];
+  for(int direction=0;direction<4;++direction)
+    expect(guidedMountOutward(upright,tilts[direction],direction,tiltAxes[direction]),"each guided tilt has a valid magnitude");
+  expect(combineGuidedMountDirections(tiltAxes,outward)&&near(outward[0],1)&&near(outward[1],0)&&near(outward[2],0),
+         "four different tilt magnitudes reconstruct the same +X");
+  guidedMountOutward(upright,tilts[0],1,tiltAxes[1]);
+  expect(!combineGuidedMountDirections(tiltAxes,outward),"repeating +X for the -X capture is rejected");
+  guidedMountOutward(upright,tilts[1],1,tiltAxes[1]);
+  guidedMountOutward(upright,tilts[3],2,tiltAxes[2]);
+  guidedMountOutward(upright,tilts[2],3,tiltAxes[3]);
+  expect(!combineGuidedMountDirections(tiltAxes,outward),"swapping the Y pair contradicts the X pair");
   AttitudeMatrix r={{{0,-1,0},{1,0,0},{0,0,1}}};float x,y;
   expect(gimbalLean(r,x,y)&&near(x,0)&&near(y,0),"upright lean remains zero at arbitrary yaw");
   r={{{.8660254f,0,.5f},{0,1,0},{-.5f,0,.8660254f}}};

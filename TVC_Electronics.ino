@@ -1,4 +1,4 @@
-// 版本：tvc-gimbal-2.5.11
+// 版本：tvc-gimbal-2.5.12
 // TVC 实验平台：两路 MPU6050 都可以作为 PID 控制源，由网页明确切换。
 //   本 PCB 两块 MPU6050 共用主控 SDA9/SCL10。
 //   IMU1：AD0=GND，地址 0x68，INT=GPIO8；IMU2：AD0=3.3V，地址 0x69，INT=GPIO2。
@@ -691,7 +691,7 @@ bool readMountVector(JsonArrayConst values,float result[3]) {
   for(int i=0;i<3;++i){
     if(!values[i].is<float>())return false;
     result[i]=values[i].as<float>();
-    if(!isfinite(result[i]))return false;
+    if(!std::isfinite(result[i]))return false;
   }
   return true;
 }
@@ -704,13 +704,18 @@ const char *saveGuidedMount(JsonVariantConst doc) {
   if(!integerIn(doc["source_id"],SOURCE_IMU1,SOURCE_IMU2)||doc["source_id"].as<int>()!=controlSource)
     return "INVALID_IMU_SOURCE";
   GravityReference proposed{};
-  float leaned[3],outward[3];
-  if(!integerIn(doc["direction"],0,3)||
-     !readMountVector(doc["upright"].as<JsonArrayConst>(),proposed.up)||
-     !readMountVector(doc["leaned"].as<JsonArrayConst>(),leaned)||
-     !readMountVector(doc["bias"].as<JsonArrayConst>(),proposed.bias)||
-     !guidedMountOutward(proposed.up,leaned,doc["direction"].as<int>(),outward))return "MOUNT_POSE_RANGE";
+  const auto poses=doc["leaned"].as<JsonArrayConst>();
+  if(poses.size()!=4)return "MOUNT_FOUR_POSES_REQUIRED";
+  if(!readMountVector(doc["upright"].as<JsonArrayConst>(),proposed.up)||
+     !readMountVector(doc["bias"].as<JsonArrayConst>(),proposed.bias))return "MOUNT_POSE_RANGE";
   for(float bias:proposed.bias)if(fabsf(bias)>=15)return "MOUNT_POSE_RANGE";
+  float axes[4][3],outward[3];
+  for(int direction=0;direction<4;++direction){
+    float leaned[3];
+    if(!readMountVector(poses[direction].as<JsonArrayConst>(),leaned)||
+       !guidedMountOutward(proposed.up,leaned,direction,axes[direction]))return "MOUNT_POSE_RANGE";
+  }
+  if(!combineGuidedMountDirections(axes,outward))return "MOUNT_DIRECTIONS_INCONSISTENT";
   // 仅在返回第一次采样的竖直姿态且保持静止时提交。
   const float norm=std::sqrt(dotMountVector(imu.a,imu.a));
   if(norm<.85f||norm>1.15f||dotMountVector(proposed.up,imu.a)<
@@ -1163,7 +1168,7 @@ void telemetry() {
   }
   control["mount_ready"]=mountingCalibrated;control["tilt_valid"]=gimbalTiltValid;
   control["gravity_reference"]=savedGravityReference?"MANUAL":"DEFAULT";
-  control["mount_method"]="GUIDED_TILT";
+  control["mount_method"]="GUIDED_TILT_4";
   control["mount_reference_ready"]=guidedMount;
   control["mount_yaw_deg"]=controlMountYawDeg(controlSource);
   auto ranges=outputs.createNestedArray("servo_range_deg");ranges.add(360);ranges.add(270);

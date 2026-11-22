@@ -74,6 +74,19 @@ inline bool guidedMountOutward(const float upright[3],const float leaned[3],int 
   return true;
 }
 
+// 每次试倾都独立推算机体 +X。相反倾向应抵消符号，X/Y 应构成右手基底。
+inline bool combineGuidedMountDirections(const float axes[4][3],float outward[3]) {
+  constexpr float agreement=0.93969262f; // cos(20°)，限制任意两次推算的方向差。
+  for(int i=0;i<4;++i){
+    for(int j=0;j<i;++j)if(dotMountVector(axes[i],axes[j])<agreement)return false;
+  }
+  for(int k=0;k<3;++k)
+    outward[k]=axes[0][k]+axes[1][k]+axes[2][k]+axes[3][k];
+  const float norm=std::sqrt(dotMountVector(outward,outward));
+  for(int k=0;k<3;++k)outward[k]/=norm;
+  return true;
+}
+
 // 用“世界竖直方向在机体中的分量”计算两向倾斜，竖直姿态没有欧拉航向奇异点。
 // 绕箭体自身 Z 轴的自旋不属于这两路云台能独立控制的自由度。
 inline bool gimbalLean(const AttitudeMatrix &r, float &x, float &y) {

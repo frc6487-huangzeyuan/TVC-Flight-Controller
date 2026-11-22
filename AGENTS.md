@@ -1,5 +1,7 @@
 # TVC 飞控工程
 
+- 2.5.12 安装标定能力为 `GUIDED_TILT_4`。`mount_config` 按 +X、−X、+Y、−Y 接收四组 `leaned` 重力采样。每组推算的机体 +X 相互差不超过 20°，回正且静止才保存。NVS 保持原格式和分 IMU 保存方式。验证覆盖两路 IMU 的坐标解算及拒绝分支，实机轴标记仍待验证。
+
 - 2.5.11 工作台使用协议 10。舵机零位标定要保留双向俯仰行程，旧记录读取其有效范围。控制律相关回归入口为 tests/gimbal.test.cpp、tests/thrust-torque.test.cpp、tests/tilt-throttle.test.cpp 和 tests/model-control.test.cpp。2.5.10 起启动预定位已移除。
 
 - 2.4.6 按用户反馈提高两路舵机指令限速：SERVO_SLEW_US_PER_TICK 从 3 改为 10，每 10ms 变化最多 10μs，手动、自动回正和启动预定位共用。按现有映射，上限为方位 180°/s、俯仰 135°/s；不是实测舵机速度。PREPOSITION_SETTLE_MS 仍为 2000。
