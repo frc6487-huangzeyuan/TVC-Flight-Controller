@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TVC 台架控制台</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="console.mjs"></script>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>TVC 台架控制台</h1>
+      <p id="link-state" role="status">飞控未连接</p>
+    </div>
+    <div class="actions">
+      <button id="connect">连接 USB 串口</button>
+      <button id="disconnect" disabled>断开</button>
+      <button id="stop" class="stop" disabled>停止输出</button>
+    </div>
+  </header>
+  <main>
+    <p id="notice" aria-live="polite"></p>
+    <section aria-labelledby="telemetry-title">
+      <div class="heading">
+        <h2 id="telemetry-title">实时遥测</h2>
+        <div class="actions">
+          <button id="wifi-observe" type="button">连接 Wi-Fi</button>
+          <button id="config" data-device disabled>读取板载参数</button>
+          <button id="record" data-device disabled>开始录制</button>
+        </div>
+      </div>
+      <dl id="telemetry">
+        <div><dt>模式 / 故障</dt><dd id="mode">—</dd></div>
+        <div><dt>IMU 与标定</dt><dd id="imu">—</dd></div>
+        <div><dt>IMU1 / IMU2 姿态对照</dt><dd id="imu-comparison">—</dd></div>
+        <div><dt>机体姿态 X / Y</dt><dd id="attitude">—</dd></div>
+        <div><dt>内环机体系角速度目标 / 反馈 X、Y</dt><dd id="body-rate">—</dd></div>
+        <div><dt>目标 / 角速度目标</dt><dd id="target">—</dd></div>
+        <div><dt>方位 / 俯仰指令</dt><dd id="gimbal">—</dd></div>
+        <div><dt>写入 PWM 对应标定角（方位 / 俯仰）</dt><dd id="pwm-angles">—</dd></div>
+        <div><dt>PWM 方位 / 俯仰 / 电调 / 重心</dt><dd id="pwm">—</dd></div>
+        <div><dt>请求 / 模型力矩</dt><dd id="torque">—</dd></div>
+        <div><dt>推力分配状态</dt><dd id="allocation">—</dd></div>
+        <div><dt>重心位移 / 总重心 XYZ</dt><dd id="mass">—</dd></div>
+      </dl>
+      <details open id="tracking-panel">
+        <summary>姿态跟踪曲线</summary>
+        <p id="tracking-source">实时 · 最近 30 秒</p>
+        <p class="tracking-legend"><span>IMU 估计</span><span>指定目标</span><span>限速参考</span></p>
+        <div class="columns tracking-plots">
+          <div><h3>机体 X</h3><canvas id="tracking-x" aria-label="机体 X 倾角与目标曲线"></canvas></div>
+          <div><h3>机体 Y</h3><canvas id="tracking-y" aria-label="机体 Y 倾角与目标曲线"></canvas></div>
+        </div>
+      </details>
+      <div class="figure">
+        <canvas id="gimbal-view" width="280" height="200" aria-label="机体坐标中的水平推力指令投影"></canvas>
+        <div>
+          <h3>水平推力指令投影</h3>
+          <p>俯视机体坐标。点离中心越远，俯仰偏转越大。</p>
+          <p>由已标定的角度指令计算。舵机实物到位需观察或独立测角。</p>
+        </div>
+      </div>
+      <details id="cad-panel">
+        <summary>三维台架视图</summary>
+        <p id="cad-status" aria-live="polite">展开加载本地 CAD。</p>
+        <canvas id="cad-view" aria-label="台架、云台指令与重心三维视图"></canvas>
+        <div class="cad-replay">
+          <label>打开飞控遥测录制<input id="cad-file" type="file" accept=".ndjson,.jsonl,application/x-ndjson"></label>
+          <label>录制帧<input id="cad-frame" type="range" min="0" max="0" value="0" disabled></label>
+          <button id="cad-live" type="button" disabled>返回实时视图</button>
+        </div>
+        <p id="cad-replay-status" aria-live="polite"></p>
+      </details>
+      <details>
+        <summary>记录云台与机体的现场实测角度</summary>
+        <p>读到机构角度时先锁定对应的遥测帧，再输入沿相同机械零位和符号测出的两轴角度。</p>
+        <button id="freeze-angle" type="button" disabled>锁定当前指令与 PWM</button>
+        <p id="frozen-angle" aria-live="polite">—</p>
+        <form id="observe">
+          <label>实测方位 °<input id="measured-az" type="number" min="-180" max="180" step="any" required></label>
+          <label>实测俯仰 °<input id="measured-el" type="number" min="-60" max="60" step="any" required></label>
+          <button id="save-observation" disabled>记录实测</button>
+        </form>
+        <p id="observation-result" aria-live="polite">—</p>
+        <button id="freeze-attitude" type="button" disabled>锁定当前机体姿态与目标</button>
+        <p id="frozen-attitude" aria-live="polite">—</p>
+        <form id="observe-attitude">
+          <label>独立实测机体 X °<input id="measured-x" type="number" min="-90" max="90" step="any" required></label>
+          <label>独立实测机体 Y °<input id="measured-y" type="number" min="-90" max="90" step="any" required></label>
+          <button id="save-attitude" disabled>记录实测倾角</button>
+        </form>
+        <p id="attitude-result" aria-live="polite">—</p>
+        <button id="export-observations" type="button" disabled>下载实测记录</button>
+      </details>
+      <details>
+        <summary>原始遥测和板载参数</summary>
+        <pre id="raw">—</pre>
+        <pre id="settings">—</pre>
+      </details>
+    </section>
+    <div class="columns">
+      <section>
+        <h2>手动与自动</h2>
+        <div class="actions">
+          <button data-cmd="manual" disabled>启用手动</button>
+          <button data-cmd="auto" disabled>启用推力闭环</button>
+          <button data-cmd="clear" disabled>清除故障</button>
+        </div>
+        <div id="run-forms"></div>
+      </section>
+      <section>
+        <h2>IMU 安装与零位</h2>
+        <div id="imu-forms"></div>
+        <p id="mount">标定未开始</p>
+        <div class="actions">
+          <button id="capture" data-device disabled>采集当前姿态</button>
+          <button data-cmd="mount_save" disabled>保存标定</button>
+          <button data-cmd="mount_cancel" disabled>取消标定</button>
+        </div>
+        <h2>云台与滑块行程</h2>
+        <p>方位 0° 是机械参考方位，俯仰 0° 是风扇轴与台架轴线平行。方位正向沿机体 +Z 按右手定则，从机体顶部向下看为逆时针。正俯仰的横向推力朝已标定的方位相位。</p>
+        <div class="mapping-scroll">
+          <table class="mapping-table">
+            <thead><tr><th>轴</th><th>实测负端</th><th>机械零位</th><th>实测正端</th><th>负侧 / 正侧斜率</th></tr></thead>
+            <tbody id="servo-maps"></tbody>
+          </table>
+        </div>
+        <p id="mapping-state">等待板载参数。角度由实测三点定义。</p>
+        <p id="travel-state">行程标定未开始</p>
+        <p id="cg-capture">滑块标定未开始</p>
+        <div id="travel-forms"></div>
+      </section>
+    </div>
+    <section>
+      <div class="heading">
+        <h2>控制参数</h2>
+        <div class="actions">
+          <button id="restore" data-device disabled>恢复已保存参数</button>
+          <button data-cmd="save" disabled>保存到飞控</button>
+        </div>
+      </div>
+      <div class="columns" id="param-forms"></div>
+      <details>
+        <summary>原始指令</summary>
+        <form id="custom">
+          <label>命令<input id="command" required maxlength="220" autocomplete="off"></label>
+          <button data-device disabled>发送</button>
+        </form>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

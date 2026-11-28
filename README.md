@@ -13,3 +13,8 @@ ESP32-S3 双 IMU 云台控制固件及网页控制台。接线、校准、操作
 Arduino IDE 中打开 `TVC_Electronics.ino`，使用 Espressif ESP32 开发板包 3.3.12、ArduinoJson 7.4.3、WebSockets 2.7.2，并按飞控说明选择 ESP32-S3 配置。修改 `web/dist` 后运行 `node tools/embed_web.mjs`，更新固件内置网页资源。当前工程不含 SuperMini 采集板固件源码。
 
 软件构建和仿真不等于实物验证；启动前预定位的舵机到位时间是估计值，没有位置反馈。操作电机前应拆桨确认舵机方向、电调停止脉宽和实际跟随时间。
+
+
+## 独立双环台架控制器
+
+本分支新增的重写工程位于 [`TVC-Bench-Control/`](TVC-Bench-Control/README.md)。新版主入口为 `TVC-Bench-Control/TVC-Bench-Control.ino`，使用角度外环与角速度内环，支持非零目标、实测舵角/PWM 标定、滑块重心、USB/Wi-Fi 和 Studio 接入。根目录继续保留旧飞控，构建新版时请选择对应子目录。当前新版为 0.1.9 预发布，实物验收尚未完成。
