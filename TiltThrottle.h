@@ -38,7 +38,10 @@ class TiltThrottle {
     if(!valid())return false;
     rate=errorRateDps;
     const float error=errorDeg>config.deadband?errorDeg-config.deadband:0;
-    requested=std::fmax(0.0f,std::fmin(config.maximum,
+    // 基础油门是联动运行时的请求下限。收敛可以减小增量，不能因负速率
+    // 把请求降到基础值以下，否则需要 D 项制动时可能先失去推力控制能力。
+    // 启动仍从零限速上升；停止、故障和复位仍可直接清零。
+    requested=std::fmax(config.base,std::fmin(config.maximum,
       config.base+config.gain*error+config.rateGain*errorRateDps));
     if(!previousUs_){previousUs_=now;return true;}
     if(now<previousUs_||now-previousUs_>50000)return false;

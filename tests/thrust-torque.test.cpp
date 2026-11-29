@@ -75,7 +75,7 @@ int main() {
   assert(control.update(g,20000,upright,stopped,sent,goal));
   assert(control.terms[0].p>0 && control.terms[0].d==0 && goal[1]>sent[1]);
   assert(control.update(g,30000,upright,moving,sent,goal));
-  assert(control.terms[0].d<0 && control.terms[1].d>0);
+  assert(control.terms[0].d>0 && control.terms[1].d<0);
   assert(!control.update(g,90000,upright,stopped,sent,goal));
   control.reset();
   assert(control.update(g,100000,upright,stopped,sent,goal));
@@ -132,6 +132,29 @@ int main() {
   AttitudeMatrix inverted=upright;
   inverted.m[0][0]=inverted.m[2][2]=-1;
   assert(!control.update(g,4020000,inverted,stopped,center,goal));
+  {
+    // 独立由四元数积分计算倾角差分，核对非零姿态及三个陀螺轴的 D 项。
+    auto geometry=g;geometry.derivativeSeconds=0;
+    auto derivativeConfig=c;derivativeConfig.gains[0]=derivativeConfig.gains[1]={.2f,0,1};
+    const float upVectors[2][3]={{0,0,1},{.2f,-.3f,.9327379f}};
+    for(const auto &up:upVectors)for(int axis=0;axis<3;++axis) {
+      Attitude attitude;
+      assert(attitude.initializeFromAccel(up[0],up[1],up[2]));
+      const auto rotation=attitude.rotation();
+      float beforeX,beforeY,afterX,afterY;
+      assert(gimbalLean(rotation,beforeX,beforeY));
+      float gyro[3]={};gyro[axis]=7;
+      constexpr float dt=.001f;
+      assert(attitude.update(gyro[0],gyro[1],gyro[2],0,0,1,dt,false));
+      assert(gimbalLean(attitude.rotation(),afterX,afterY));
+      ThrustTorqueControl derivative;
+      assert(derivative.configure(derivativeConfig));
+      assert(derivative.update(geometry,10000,rotation,gyro,center,goal));
+      assert(std::fabs(derivative.terms[0].d+(afterX-beforeX)/dt)<.01f);
+      assert(std::fabs(derivative.terms[1].d+(afterY-beforeY)/dt)<.01f);
+    }
+  }
+  std::puts("PASS gyro damping agrees with physical X/Y tilt derivatives at upright and tilted attitudes");
   std::puts("PASS next issued ESC estimate, reverse demand ramp-down and inverted rejection");
   std::puts("PASS ±25 degree elevation, both unwind directions, projected correction, home dwell, and resume");
   std::puts("PASS target ramp, gyro damping, thrust allocation, slew, saturation, and integral guard");

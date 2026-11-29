@@ -79,12 +79,12 @@ int main(){
   expect(pid.update(1010000,-20,20,actual,target)==GimbalPid::WAITING&&near(terms.output,pid.x().terms().output),"duplicate samples do not integrate or differentiate");
   expect(pid.update(1100000,0,0,actual,target)==GimbalPid::INVALID,"unknown sampling gaps are rejected");
   pid.reset();expect(pid.update(9000000,0,-10,actual,target)==GimbalPid::WAITING,"reset clears old sample time");
-  expect(pid.update(9010000,0,-10,actual,target)==GimbalPid::UPDATED&&target[0]>1500&&target[1]==1500,
-         "correction perpendicular to the sent azimuth starts at zero elevation");
+  expect(pid.update(9010000,0,-10,actual,target)==GimbalPid::UPDATED&&target[0]>1500&&target[1]>1500&&target[1]<=1503,
+         "perpendicular correction uses only the small next-command heading component");
   actual[0]=GimbalPid::angleToUs(220,0);
   actual[1]=GimbalPid::angleToUs(135+10*std::sin(40*.0174532925199433f),1);
-  expect(pid.update(9020000,0,-10,actual,target)==GimbalPid::UPDATED&&target[0]>actual[0]&&target[1]==actual[1]&&pid.limited(),
-         "turning azimuth retains the reachable elevation component and inhibits integration");
+  expect(pid.update(9020000,0,-10,actual,target)==GimbalPid::UPDATED&&target[0]>actual[0]&&target[1]>actual[1]&&pid.limited(),
+         "turning azimuth projects onto its next bounded command and inhibits integration");
   pid.reset();actual[1]=1500;
   pid.update(9000000,0,10,actual,target);
   expect(pid.update(9010000,0,10,actual,target)==GimbalPid::UPDATED&&target[0]>actual[0]&&target[1]<1500,
@@ -166,6 +166,31 @@ int main(){
     trim.update(10000,0,0,atCenter,goal);
     expect(trim.update(20000,0,0,atCenter,goal)==GimbalPid::UPDATED&&goal[1]>1500,
            "measured trim works at zero attitude error");
+  }
+  {
+    auto c=config();c.x={.6f,0,.12f};c.y=c.x;c.stepUs=25;
+    int sent[2]={1500,1500},goal[2]={1500,1500};
+    GimbalPid small(c);
+    small.update(10000,.5f,0,sent,goal);
+    small.update(20000,.5f,0,sent,goal);
+    expect(goal[0]==1500&&goal[1]<1500,"small P demand holds azimuth but retains restoring elevation");
+    GimbalPid braking(c);
+    braking.update(10000,-.2f,0,sent,goal);
+    braking.update(20000,0,0,sent,goal);
+    expect(braking.x().terms().d<-.5f&&goal[1]<1500,
+           "crossing the target preserves small derivative braking instead of centering elevation");
+    c.trim[0]=.3f;
+    GimbalPid trim(c);
+    trim.update(10000,0,0,sent,goal);trim.update(20000,0,0,sent,goal);
+    expect(goal[1]>1500,"sub-degree measured trim survives the direction hysteresis");
+    // 残差需变回 PID 坐标；喷气、吸气下饱和积分都不能继续向外增长。
+    for(float thrustSign : {-1.f,1.f}) {
+      c=config();c.x={0,.2f,0};c.y={0,0,0};c.thrustSign=thrustSign;
+      c.travel={{1500,1500},{1500,1500},true};
+      GimbalPid blocked(c);
+      for(int tick=1;tick<=1000;++tick)blocked.update(tick*10000,-1,0,sent,goal);
+      expect(std::fabs(blocked.x().terms().i)<.09f,"both thrust directions stop integral growth into blocked travel");
+    }
   }
   std::printf("PASS %d gimbal geometry and PID checks; no physical hardware used.\n",checks);
 }

@@ -1,4 +1,4 @@
-// 版本：tvc-gimbal-2.5.21
+// 版本：tvc-gimbal-2.5.22
 // TVC 实验平台：两路 MPU6050 都可以作为 PID 控制源，由网页明确切换。
 //   本 PCB 两块 MPU6050 共用主控 SDA9/SCL10。
 //   IMU1：AD0=GND，地址 0x68，INT=GPIO8；IMU2：AD0=3.3V，地址 0x69，INT=GPIO2。

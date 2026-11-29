@@ -93,7 +93,9 @@ class ThrustTorqueControl {
       for(int k=0;k<2;++k)reference_[k]+=move[k]*fraction;
     }
     const float alpha=dt>0 ? dt/(dt+g.derivativeSeconds) : 1;
-    rate_[0]+=alpha*(vx-rate_[0]);rate_[1]+=alpha*(vy-rate_[1]);
+    // gimbalLean 的实物 X/Y 已交叉：X 使用 -upY，Y 使用 -upX。
+    // 倾角导数必须同步交换，否则 D 项会变成交叉轴反馈而不是本轴阻尼。
+    rate_[0]+=alpha*(vy-rate_[0]);rate_[1]+=alpha*(vx-rate_[1]);
     calculate(g,x,y,rate_[0],rate_[1],dt,sent,goal,esc);
     return true;
   }

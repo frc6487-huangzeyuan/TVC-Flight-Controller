@@ -29,8 +29,11 @@ int main(){
          "negative error rate reduces thrust while converging");
   expect(t.updateTarget(now+20000,10,5,true)&&t.requested==34,
          "positive error rate adds thrust when tracking error grows");
-  expect(t.updateTarget(now+30000,10,-50,true)&&t.requested==0,
-         "strong convergence rate cannot command negative throttle");
+  expect(t.updateTarget(now+30000,10,-50,true)&&t.requested==20,
+         "strong convergence preserves base throttle for derivative braking authority");
+  const float beforeHistory=t.percent;
+  expect(t.updateTarget(now+40000,0,0,false)&&t.percent<=beforeHistory,
+         "the base request floor does not increase throttle on historical input");
   t.reset();expect(t.percent==0&&t.requested==0,"reset clears all throttle state");
   expect(!t.update(now,NAN,true),"nonfinite orientation rejected");
   t.config.maximum=30;t.config.base=40;expect(!t.valid(),"base cannot exceed cap");t.config.base=0;t.config.ramp=0;expect(!t.valid(),"zero rate rejected");

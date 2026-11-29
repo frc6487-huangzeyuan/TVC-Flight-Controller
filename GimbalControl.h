@@ -303,9 +303,8 @@ class GimbalPid {
     // 小于舵机安定分辨率的二维向量沿当前方位投影，不驱动方位换向。
     const float correctionMagnitude=std::hypot(vx,vy);
     constexpr float RAD=.0174532925199433f;
-    const float heading=(current-config_.azimuthZero)*RAD;
-    // 竖直附近保留方位和俯仰中位。1°进入、0.5°退出可避免噪声
-    // 让二维向量方向在零附近绕圈，从而反复选择方位等效解。
+    // 1°进入、0.5°退出只控制方位跟踪，不能把小纠偏和 D 阻尼一起清零。
+    // 否则机体正在穿过目标时会突然失去制动，可能形成反复越过目标的极限环。
     if(correctionMagnitude<(trackingDirection_?0.5f:1.0f)) {
       trackingDirection_=false;
       azimuth=current;
@@ -314,10 +313,17 @@ class GimbalPid {
       trackingDirection_=true;
       saturated=correctionAngles(config_,vx,vy,current,azimuth,elevation)||saturated;
     }
-    // 转向过程中，只施加期望纠偏在当前已发送方位上的分量。
-    // 方位来自上一拍 PWM 指令，实际舵机的位置和跟随速度需实物核对。
+    // 先限制本拍方位指令，再把二维纠偏投影到这个可发送方向。
+    // 小纠偏保持方位时仍保留有符号俯仰；转向中也使用同一连续公式，
+    // 避免旧实现跨过 5° 门槛时切换俯仰算法。PWM 指令仍不是实测位置。
     const bool turning=std::fabs(azimuth-current)>5;
-    if(turning)elevation=ELEVATION_CENTER_DEG+vx*std::cos(heading)+vy*std::sin(heading);
+    const int azimuthDemand=config_.travel.clamp(0,angleToUs(azimuth,0));
+    targetUs[0]=config_.travel.clamp(0,actualUs[0]+std::max(-config_.stepUs,
+      std::min(config_.stepUs,azimuthDemand-actualUs[0])));
+    const float heading=(usToAngle(targetUs[0],0)-config_.azimuthZero)*RAD;
+    elevation=ELEVATION_CENTER_DEG+vx*std::cos(heading)+vy*std::sin(heading);
+    const float crossTrack=-vx*std::sin(heading)+vy*std::cos(heading);
+    saturated |= std::fabs(crossTrack)>.0675f;
     int desired[2]={angleToUs(azimuth,0),angleToUs(elevation,1)};
     bool slew=false;
     for(int k=0;k<2;++k) {
@@ -336,8 +342,8 @@ class GimbalPid {
       const float residualX=requested[0]-sentElevation*std::cos(sentHeading);
       const float residualY=requested[1]-sentElevation*std::sin(sentHeading);
       // 忽略不到半个俯仰 PWM 量化步长的残差，分别限制继续推大残差的积分。
-      residual_[0]=std::fabs(residualX)>.0675f?config_.signX*residualX:0;
-      residual_[1]=std::fabs(residualY)>.0675f?config_.signY*residualY:0;
+      residual_[0]=std::fabs(residualX)>.0675f?config_.thrustSign*config_.signX*residualX:0;
+      residual_[1]=std::fabs(residualY)>.0675f?config_.thrustSign*config_.signY*residualY:0;
     }
     sampleUs_=sampleUs;
     return UPDATED;
