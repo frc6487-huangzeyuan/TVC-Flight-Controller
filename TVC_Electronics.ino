@@ -1,4 +1,4 @@
-// 版本：tvc-gimbal-2.5.22
+// 版本：tvc-gimbal-2.5.24
 // TVC 实验平台：两路 MPU6050 都可以作为 PID 控制源，由网页明确切换。
 //   本 PCB 两块 MPU6050 共用主控 SDA9/SCL10。
 //   IMU1：AD0=GND，地址 0x68，INT=GPIO8；IMU2：AD0=3.3V，地址 0x69，INT=GPIO2。
@@ -275,7 +275,7 @@ bool commandNeedsEpoch(const char *command) {
     !strcmp(command,"set_mode") || !strcmp(command,"calibrate") || !strcmp(command,"restore_calibration") || !strcmp(command,"mount_config") ||
     !strcmp(command,"world_zero") || !strcmp(command,"clear_fault") || !strcmp(command,"pid_config") ||
     !strcmp(command,"select_imu") || !strcmp(command,"tilt_throttle_config") || !strcmp(command,"servo_calibrate") ||
-    !strcmp(command,"thrust_direction") ||
+    !strcmp(command,"thrust_direction") || !strcmp(command,"phase_lead_config") || !strcmp(command,"cascade_config") ||
     !strcmp(command,"torque_config") || !strcmp(command,"attitude_target") ||
     !strcmp(command,"servo_travel_start") || !strcmp(command,"servo_travel_step") || !strcmp(command,"servo_travel_jog") ||
     !strcmp(command,"servo_travel_zero") || !strcmp(command,"servo_travel_capture") || !strcmp(command,"servo_travel_save");
@@ -644,9 +644,13 @@ void safetyTask(void *) {
                      controlAttitude.rotation(),bodyG,servoActual,servoTarget,&esc))latchFault("TORQUE_CONTROL_INVALID");
           else escTarget=esc.targetUs(thrustTorque.throttlePct);
         } else if (autoEnabled && servoEnabled) {
+          float rateX=0,rateY=0;
+          const bool cascade=automaticPid.config().cascade.enabled;
           if(!gimbalTiltValid)latchFault("ATTITUDE_INVALID");
+          else if(cascade&&!imuFresh(nowUs))latchFault("CASCADE_IMU_STALE");
+          else if(cascade&&!gimbalLeanRates(controlAttitude.rotation(),bodyG,rateX,rateY))latchFault("PID_INVALID");
           else if (automaticPid.updateTargeted(nowUs,autoTargetX,autoTargetY,autoErrorPitch,autoErrorRoll,
-                                  servoActual,servoTarget,newMeasurement&&ageUs<=IMU_FRESH_US)==GimbalPid::INVALID)
+                                  servoActual,servoTarget,newMeasurement&&ageUs<=IMU_FRESH_US,rateX,rateY)==GimbalPid::INVALID)
             latchFault("PID_INVALID");
         }
         lastControlMeasurementUs=imu.t;
@@ -668,14 +672,17 @@ void safetyTask(void *) {
       if(tiltThrottleEnabled){
         if(!autoEnabled||!servoEnabled||!escArmed||fault[0]||!gimbalTiltValid)stopEscOutput();
         else {
+          // 普通姿态模式：PID 负责云台方向，目标误差及其变化率负责油门幅度。
+          // 这里传入的是固定目标下误差大小的导数，不对目标跳变直接求差分。
           const float errorX=autoTargetX-autoErrorPitch,errorY=autoTargetY-autoErrorRoll;
           const float errorMagnitude=std::hypot(errorX,errorY);
-          const float rateX=automaticPid.x().measurementRate();
-          const float rateY=automaticPid.y().measurementRate();
+          const float rateX=automaticPid.measurementRate(0);
+          const float rateY=automaticPid.measurementRate(1);
           const float errorRate=errorMagnitude>.15f?
             -(errorX*rateX+errorY*rateY)/errorMagnitude:0;
           if(!tiltThrottle.updateTarget(nowUs,errorMagnitude,errorRate,imuFresh(nowUs)))
             latchFault("THROTTLE_INVALID");
+          // 此处得到脉宽目标，后级 ESC 输出仍以每 10 ms 最多 5us 跟随。
           else escTarget=tiltThrottle.pulse(escStop,escMax);
         }
       }
@@ -934,6 +941,37 @@ void handleFrame(char *line, int source) {
           ok=true;reason="SERVO_CALIBRATION_SAVED";
         }
       }
+    } else if(!strcmp(command,"phase_lead_config")) {
+      if(operatingMode!=MODE_ATTITUDE)reason="MODE_LOCKED";
+      else if(servoEnabled||escArmed||escArming||cgServoEnabled||calibrating)reason="STOP_OUTPUTS_FIRST";
+      else {
+        auto next=automaticPid.config();
+        const bool numbers=doc["enabled"].is<bool>()&&doc["zero_ms"].is<float>()&&doc["pole_ms"].is<float>();
+        next.phaseLead={doc["enabled"].as<bool>(),doc["zero_ms"].as<float>()*.001f,doc["pole_ms"].as<float>()*.001f};
+        GimbalPid proposed(next);
+        if(!numbers||!proposed.configurationValid())reason="PHASE_LEAD_CONFIG";
+        else{automaticPid=proposed;thrustTorque.reset();++epoch;ok=true;reason="PHASE_LEAD_CONFIGURED";}
+      }
+    } else if(!strcmp(command,"cascade_config")) {
+      if(operatingMode!=MODE_ATTITUDE)reason="MODE_LOCKED";
+      else if(servoEnabled||escArmed||escArming||cgServoEnabled||calibrating)reason="STOP_OUTPUTS_FIRST";
+      else {
+        auto next=automaticPid.config();
+        const char *keys[]={"angle_kp_x","angle_kp_y","rate_kp_x","rate_ki_x","rate_kd_x",
+          "rate_kp_y","rate_ki_y","rate_kd_y","max_rate_dps","filter_ms","integral_limit_deg"};
+        bool numbers=doc["enabled"].is<bool>();
+        for(const char *key:keys)numbers=numbers&&doc[key].is<float>()&&isfinite(doc[key].as<float>());
+        auto &c=next.cascade;
+        c.enabled=doc["enabled"].as<bool>();
+        c.angleKp[0]=doc["angle_kp_x"];c.angleKp[1]=doc["angle_kp_y"];
+        c.rate[0]={doc["rate_kp_x"],doc["rate_ki_x"],doc["rate_kd_x"]};
+        c.rate[1]={doc["rate_kp_y"],doc["rate_ki_y"],doc["rate_kd_y"]};
+        c.maxRateDps=doc["max_rate_dps"];c.filterSeconds=doc["filter_ms"].as<float>()*.001f;
+        c.integralLimitDeg=doc["integral_limit_deg"];
+        GimbalPid proposed(next);
+        if(!numbers||!proposed.configurationValid())reason="CASCADE_CONFIG";
+        else{automaticPid=proposed;thrustTorque.reset();++epoch;ok=true;reason="CASCADE_CONFIGURED";}
+      }
     } else if(!strcmp(command,"pid_config")) {
       if(servoEnabled||escArmed||escArming||calibrating)reason="STOP_OUTPUTS_FIRST";
       else {
@@ -995,7 +1033,8 @@ void handleFrame(char *line, int source) {
       } else if(!autoEnabled||!servoEnabled)reason="TARGET_NOT_READY";
       else {
         autoTargetX=targetX;autoTargetY=targetY;
-        automaticPid.reset();
+        // 双环目标跳变只改变外环参考，不丢弃内环陀螺滤波与制动状态。
+        if(!automaticPid.config().cascade.enabled)automaticPid.reset();
         ok=true;reason="TARGET_ACCEPTED";
       }
     } else if(!strcmp(command,"servo_enable")) {
@@ -1058,6 +1097,7 @@ void handleFrame(char *line, int source) {
       if(!motorModeAllowed())reason="MODE_LOCKED";
       else if(doc.containsKey("thrust_torque")&&!doc["thrust_torque"].is<bool>())reason="TORQUE_CONFIG";
       else if(useTorque&&(operatingMode!=MODE_ATTITUDE||!thrustTorque.config().valid()))reason="TORQUE_CONFIG";
+      else if(useTorque&&automaticPid.config().cascade.enabled)reason="CASCADE_TORQUE_CONFLICT";
       else if(useTorque&&!freshHeartbeat())reason="TORQUE_NOT_READY";
       else if(cgServoDirection)reason="CG_SERVO_MOVING";
       else if(!ready||!escConfigured)reason="NOT_READY";
@@ -1225,7 +1265,7 @@ void telemetry() {
   const float targetX=torqueActive?thrustTorque.target()[0]:autoTargetX;
   const float targetY=torqueActive?thrustTorque.target()[1]:autoTargetY;
   control["tilt_target_active"]=targetActive;
-  control["tilt_target_mode"]=torqueActive?"THRUST_TORQUE":"VECTOR_PID";
+  control["tilt_target_mode"]=torqueActive?"THRUST_TORQUE":automaticPid.config().cascade.enabled?"CASCADE_PID":"VECTOR_PID";
   auto targetTilt=control.createNestedArray("tilt_target_deg");
   targetTilt.add(targetActive?targetX:0);targetTilt.add(targetActive?targetY:0);
   const float targetErrorX=targetActive?targetX-autoErrorPitch:0;
@@ -1233,7 +1273,7 @@ void telemetry() {
   auto targetError=control.createNestedArray("tilt_target_error_deg");
   targetError.add(targetErrorX);targetError.add(targetErrorY);
   control["tilt_target_reached"]=targetActive&&std::hypot(targetErrorX,targetErrorY)<=1.0f;
-  control["algorithm"]=torqueActive?"THRUST_TORQUE":"VECTOR_PID";control["geometry"]="AZIMUTH_ELEVATION";
+  control["algorithm"]=torqueActive?"THRUST_TORQUE":automaticPid.config().cascade.enabled?"CASCADE_PID":"VECTOR_PID";control["geometry"]="AZIMUTH_ELEVATION";
   auto torque=control["thrust_torque"].to<JsonObject>();
   torque["active"]=torqueActive;torque["prepared"]=torquePrepared;
   torque["limited"]=thrustTorque.limited;
@@ -1295,6 +1335,30 @@ void telemetry() {
   control["azimuth_zero_deg"]=cfg.azimuthZero;control["sign_x"]=cfg.signX;control["sign_y"]=cfg.signY;
   auto mount=control.createNestedArray("mount_matrix");for(int r=0;r<3;++r)for(int c=0;c<3;++c)mount.add(mountingMatrix[r][c]);
   auto pid=control.createNestedObject("pid");pid["dt_s"]=automaticPid.dt();
+  auto lead=control["phase_lead"].to<JsonObject>();
+  lead["enabled"]=cfg.phaseLead.enabled;
+  lead["zero_ms"]=cfg.phaseLead.zeroSeconds*1000;lead["pole_ms"]=cfg.phaseLead.poleSeconds*1000;
+  lead["branch"]="ANGLE_P_FEEDBACK";
+  auto leadOffset=lead["offset_deg"].to<JsonArray>();
+  leadOffset.add(torqueActive?thrustTorque.phaseLeadOffset(0):automaticPid.phaseLeadOffset(0));
+  leadOffset.add(torqueActive?thrustTorque.phaseLeadOffset(1):automaticPid.phaseLeadOffset(1));
+  auto cascade=control["cascade"].to<JsonObject>();
+  const auto &cc=cfg.cascade;
+  cascade["enabled"]=cc.enabled;cascade["active"]=cc.enabled&&autoEnabled&&servoEnabled&&!torqueActive;
+  cascade["angle_kp_x"]=cc.angleKp[0];cascade["angle_kp_y"]=cc.angleKp[1];
+  cascade["rate_kp_x"]=cc.rate[0].kp;cascade["rate_ki_x"]=cc.rate[0].ki;cascade["rate_kd_x"]=cc.rate[0].kd;
+  cascade["rate_kp_y"]=cc.rate[1].kp;cascade["rate_ki_y"]=cc.rate[1].ki;cascade["rate_kd_y"]=cc.rate[1].kd;
+  cascade["max_rate_dps"]=cc.maxRateDps;cascade["filter_ms"]=cc.filterSeconds*1000;
+  cascade["integral_limit_deg"]=cc.integralLimitDeg;
+  auto rateTarget=cascade["target_rate_dps"].to<JsonArray>();
+  auto rateMeasured=cascade["measured_rate_dps"].to<JsonArray>();
+  auto rateError=cascade["rate_error_dps"].to<JsonArray>();
+  for(int axis=0;axis<2;++axis){
+    const auto &a=automaticPid.cascade(axis);const auto &t=a.terms();
+    rateTarget.add(a.targetRate());rateMeasured.add(a.measurementRate());rateError.add(t.error);
+    auto terms=cascade[axis==0?"x":"y"].to<JsonObject>();
+    terms["p_deg"]=t.p;terms["i_deg"]=t.i;terms["d_deg"]=t.d;terms["output_deg"]=t.output;
+  }
   pid["output_limit_deg"]=cfg.limit;pid["limited"]=automaticPid.limited();
   pid["trim_x_deg"]=cfg.trim[0];pid["trim_y_deg"]=cfg.trim[1];
   appendPidTelemetry(pid.createNestedObject("x"),automaticPid.x());

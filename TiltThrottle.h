@@ -27,7 +27,10 @@ class TiltThrottle {
     tilt=std::acos(z)*57.29577951308232f;
     return updateMagnitude(now,tilt,tiltRateDps,fresh);
   }
-  // 目标跟踪版：errorDeg=|目标-实测|，errorRate 为正表示误差扩大，负表示正在收敛。
+  // 普通姿态模式的油门幅度调度，不是带推力传感器的牛顿单位闭环。
+  // errorDeg=|目标-实测|，errorRate 为正表示误差扩大，负表示正在收敛。
+  // 输入单位为度、度/秒；完整调用、两级限速和模式互斥见
+  // docs/oscillation-review-20261129.md 的“推力控制逻辑”。
   bool updateTarget(uint64_t now,float errorDeg,float errorRateDps,bool fresh){
     if(!std::isfinite(errorDeg)||errorDeg<0||!std::isfinite(errorRateDps)||!now)return false;
     tilt=errorDeg;

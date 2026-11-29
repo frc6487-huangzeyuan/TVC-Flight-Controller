@@ -1,6 +1,7 @@
 #pragma once
 #include "Attitude.h"
 #include "AutoLevelPid.h"
+#include "CascadePid.h"
 #include "ServoLimits.h"
 #include <algorithm>
 
@@ -108,6 +109,22 @@ inline bool gimbalControlUpright(const AttitudeMatrix &r) {
   return std::isfinite(r.m[2][2]) && r.m[2][2]>.001f;
 }
 
+// 陀螺为安装矩阵变换、减零偏后的机体系 °/s。u 是世界竖直在机体中的方向。
+// du/dt=-ω×u，再对 atan2(-uY,uZ) / atan2(-uX,uZ) 求导；同步实物 X/Y 交换。
+inline bool gimbalLeanRates(const AttitudeMatrix &r,const float gyro[3],float &x,float &y) {
+  if(!gimbalControlUpright(r))return false;
+  for(int k=0;k<3;++k)if(!std::isfinite(gyro[k])||!std::isfinite(r.m[2][k]))return false;
+  const auto &u=r.m[2];
+  const float dz=gyro[1]*u[0]-gyro[0]*u[1];
+  const float dx=gyro[2]*u[1]-gyro[1]*u[2];
+  const float dy=gyro[0]*u[2]-gyro[2]*u[0];
+  const float denX=u[0]*u[0]+u[2]*u[2],denY=u[1]*u[1]+u[2]*u[2];
+  if(denX<1e-6f||denY<1e-6f)return false;
+  x=(u[1]*dz-u[2]*dy)/denY;
+  y=(u[0]*dz-u[2]*dx)/denX;
+  return std::isfinite(x)&&std::isfinite(y);
+}
+
 // 可选的已标定小角度动力学：q¨ = A q + B (v - bias)。
 // q 为机体倾角（度），v 为二维纠偏角（度）；时间单位为秒。
 // 未提供标定时保持普通 PID。不得把仿真 CAD 参数当成实物标定。
@@ -134,6 +151,8 @@ struct GimbalConfig {
   GimbalTravel travel{};
   float trim[2]={0,0}; // 非模型角度 PID 的实测配平偏转向量，单位度。
   float thrustSign=1.0f; // +1 喷气，-1 吸气；仅改变控制分配，不反转电调。
+  PhaseLeadConfig phaseLead{};
+  CascadeConfig cascade{};
 };
 
 // 协议逻辑刻度：方位 0..360°、俯仰 0..270°且 135°为中位；实体俯仰舵机为 180°。
@@ -142,10 +161,11 @@ class GimbalPid {
  public:
   enum Result { WAITING,UPDATED,INVALID };
   explicit GimbalPid(const GimbalConfig &c)
-      : config_(c),x_(c.x,controlLimit(c),c.integralLimit,c.derivativeSeconds),
-        y_(c.y,controlLimit(c),c.integralLimit,c.derivativeSeconds) { reset(); }
+      : config_(c),x_(c.x,controlLimit(c),c.integralLimit,c.derivativeSeconds,c.phaseLead),
+        y_(c.y,controlLimit(c),c.integralLimit,c.derivativeSeconds,c.phaseLead) { reset(); }
   bool configurationValid() const {
-    return config_.model.valid() && x_.configurationValid() && y_.configurationValid() &&
+    return config_.model.valid() && config_.cascade.valid() &&
+      !(config_.cascade.enabled&&config_.model.enabled) && x_.configurationValid() && y_.configurationValid() &&
       config_.limit>=1 && config_.limit<=50 && std::isfinite(config_.azimuthZero) &&
       std::hypot(config_.trim[0],config_.trim[1])<=std::min(config_.limit,ELEVATION_MAX_DEFLECTION_DEG) &&
       config_.azimuthZero>=0 && config_.azimuthZero<=360 &&
@@ -155,11 +175,19 @@ class GimbalPid {
   }
   void reset() {
     x_.reset();y_.reset();sampleUs_=0;dt_=0;limited_=false;
+    for(auto &axis:cascade_)axis.reset();
     residual_[0]=residual_[1]=0;
     trackingDirection_=false;
   }
   const AnglePid &x() const { return x_; }
   const AnglePid &y() const { return y_; }
+  const CascadeAxis &cascade(int axis) const { return cascade_[axis]; }
+  float measurementRate(int axis) const {
+    return config_.cascade.enabled?cascade_[axis].measurementRate():(axis==0?x_:y_).measurementRate();
+  }
+  float phaseLeadOffset(int axis) const {
+    return config_.cascade.enabled?cascade_[axis].phaseLeadOffset():(axis==0?x_:y_).phaseLeadOffset();
+  }
   float dt() const { return dt_; }
   bool limited() const { return limited_; }
   const GimbalConfig &config() const { return config_; }
@@ -273,25 +301,38 @@ class GimbalPid {
   // 现有调用保持默认目标 0°；目标值本身由命令层限制。
   Result updateTargeted(uint64_t sampleUs,float targetX,float targetY,
                         float leanX,float leanY,const int actualUs[2],
-                        int targetUs[2],bool allowIntegral=true) {
+                        int targetUs[2],bool allowIntegral=true,float rateX=NAN,float rateY=NAN) {
     if(!configurationValid() || !sampleUs ||
        !std::isfinite(targetX) || !std::isfinite(targetY) ||
        !std::isfinite(leanX) || !std::isfinite(leanY)) return INVALID;
+    if(config_.cascade.enabled&&(!std::isfinite(rateX)||!std::isfinite(rateY)))return INVALID;
     for(int k=0;k<2;++k)
       if(config_.travel.calibrated?actualUs[k]!=config_.travel.clamp(k,actualUs[k]):
                                   (actualUs[k]<500 || actualUs[k]>2500))return INVALID;
     if(sampleUs_ && sampleUs<sampleUs_) return INVALID;
     if(sampleUs==sampleUs_) return WAITING;
-    if(!sampleUs_) { x_.prime(leanX);y_.prime(leanY);sampleUs_=sampleUs;return WAITING; }
+    if(!sampleUs_) {
+      x_.prime(leanX);y_.prime(leanY);
+      if(config_.cascade.enabled){cascade_[0].prime(leanX,rateX);cascade_[1].prime(leanY,rateY);}
+      sampleUs_=sampleUs;return WAITING;
+    }
     uint64_t elapsed=sampleUs-sampleUs_;
     if(elapsed<100 || elapsed>config_.maxGapUs) return INVALID;
     dt_=float(elapsed)/1e6f;
     const float control=controlLimit(config_);
     const bool canIntegrate=allowIntegral && (!config_.model.enabled || !limited_);
-    if(!x_.update(targetX,leanX,dt_,-control,control,canIntegrate,residual_[0]) ||
-       !y_.update(targetY,leanY,dt_,-control,control,canIntegrate,residual_[1])) return INVALID;
+    float ux,uy;
+    if(config_.cascade.enabled) {
+      if(!cascade_[0].update(config_.cascade,0,config_.phaseLead,targetX,leanX,rateX,dt_,control,canIntegrate,residual_[0]) ||
+         !cascade_[1].update(config_.cascade,1,config_.phaseLead,targetY,leanY,rateY,dt_,control,canIntegrate,residual_[1]))return INVALID;
+      ux=cascade_[0].terms().output;uy=cascade_[1].terms().output;
+    } else {
+      if(!x_.update(targetX,leanX,dt_,-control,control,canIntegrate,residual_[0]) ||
+         !y_.update(targetY,leanY,dt_,-control,control,canIntegrate,residual_[1])) return INVALID;
+      ux=x_.terms().output;uy=y_.terms().output;
+    }
     float vx,vy;
-    correctionVector(config_,leanX,leanY,x_.terms().output,y_.terms().output,vx,vy);
+    correctionVector(config_,leanX,leanY,ux,uy,vx,vy);
     if(!std::isfinite(vx)||!std::isfinite(vy))return INVALID;
     const float requested[2]={vx,vy};
     const float magnitude=std::hypot(vx,vy);
@@ -352,6 +393,7 @@ class GimbalPid {
   float residual_[2]={0,0};
   GimbalConfig config_;
   AnglePid x_,y_;
+  CascadeAxis cascade_[2];
   uint64_t sampleUs_;
   float dt_;
   bool limited_;

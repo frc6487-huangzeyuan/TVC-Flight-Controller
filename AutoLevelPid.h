@@ -1,6 +1,7 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include "PhaseLead.h"
 
 // 不依赖 Arduino 的 PID 运算；输入为机体欧拉角，单位为度，时间单位为秒。
 // 输出以及 P/I/D 各项的贡献均为舵机修正角度，尚未乘方向系数。
@@ -9,26 +10,29 @@ struct PidTerms { float error, p, i, d, output; };
 
 class AnglePid {
  public:
-  AnglePid(PidGains gains, float limit, float integralLimit, float filterSeconds)
+  AnglePid(PidGains gains, float limit, float integralLimit, float filterSeconds,
+           PhaseLeadConfig phaseLead = {})
       : gains_(gains), limit_(limit), integralLimit_(integralLimit),
-        filterSeconds_(filterSeconds) { reset(); }
+        filterSeconds_(filterSeconds),phaseLeadConfig_(phaseLead) { reset(); }
 
   void reset() {
     terms_ = {0,0,0,0,0}; previous_ = filteredRate_ = 0; primed_ = false;
+    phaseLead_.reset();
   }
   void prime(float measurement) {
-    reset(); previous_ = measurement; primed_ = true;
+    reset(); previous_ = measurement; primed_ = true;phaseLead_.prime(measurement);
   }
   const PidTerms &terms() const { return terms_; }
   PidGains gains() const { return gains_; }
   float measurementRate() const { return filteredRate_; }
+  float phaseLeadOffset() const { return phaseLead_.offset(); }
 
   bool configurationValid() const {
     return finite(gains_.kp) && finite(gains_.ki) && finite(gains_.kd) &&
            gains_.kp >= 0 && gains_.ki >= 0 && gains_.kd >= 0 &&
            finite(limit_) && limit_ > 0 && finite(integralLimit_) &&
            integralLimit_ >= 0 && integralLimit_ <= limit_ &&
-           finite(filterSeconds_) && filterSeconds_ >= 0;
+           finite(filterSeconds_) && filterSeconds_ >= 0 && phaseLeadConfig_.valid();
   }
 
   // 调用者提供执行器在本次控制周期内能够到达的输出范围，
@@ -47,7 +51,9 @@ class AnglePid {
     const float rate = primed_ ? angleDifference(measurement, previous_) / dt : 0;
     const float alpha = filterSeconds_ > 0 ? dt / (filterSeconds_ + dt) : 1;
     const float filtered = filteredRate_ + alpha * (rate - filteredRate_);
-    const float p = gains_.kp * error;           //P
+    if(!phaseLead_.update(phaseLeadConfig_,measurement,dt))return false;
+    // 只在 P 支路超前角度反馈。I 使用真实误差，D 不再微分超前量，避免二次放大噪声。
+    const float p = gains_.kp * angleDifference(target,measurement+phaseLead_.offset());
     // 对测量值求微分；目标不变时，误差变化率 de/dt = -dy/dt。
     // 因此改变目标值不会产生微分冲击。
     const float d = -gains_.kd * filtered;            //D
@@ -85,6 +91,8 @@ class AnglePid {
   float limit_, integralLimit_, filterSeconds_, previous_, filteredRate_;
   bool primed_;
   PidTerms terms_;
+  PhaseLeadConfig phaseLeadConfig_;
+  PhaseLeadFeedback phaseLead_;
 };
 
 struct AutoLevelPidConfig {

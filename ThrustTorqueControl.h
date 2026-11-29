@@ -65,24 +65,21 @@ class ThrustTorqueControl {
     limited=false;travelLimited=false;
     throttlePct=0;
     for(int k=0;k<2;++k) { terms[k]={};rate_[k]=0;requestedNm[k]=0;allocatedNm[k]=0; }
+    for(auto &lead:phaseLead_)lead.reset();
   }
 
   bool update(const GimbalConfig &g,uint64_t now,const AttitudeMatrix &r,const float gyro[3],
               const int sent[2],int goal[2],const TorqueEscStep *esc=nullptr) {
-    if (!config_.valid() || !now || (previousUs_ && (now<=previousUs_ || now-previousUs_>g.maxGapUs)))
+    if (!config_.valid() || !g.phaseLead.valid() || !now || (previousUs_ && (now<=previousUs_ || now-previousUs_>g.maxGapUs)))
       return false;
     float x,y;
     if (!gimbalControlUpright(r) || !gimbalLean(r,x,y)) return false;
     // 竖直单位向量在机体系中的导数为 -ω×u；据此求两路倾角的真实角速度。
-    const auto &u=r.m[2];
-    const float dz=gyro[1]*u[0]-gyro[0]*u[1];
-    const float dx=gyro[2]*u[1]-gyro[1]*u[2];
-    const float dy=gyro[0]*u[2]-gyro[2]*u[0];
-    const float denX=u[0]*u[0]+u[2]*u[2],denY=u[1]*u[1]+u[2]*u[2];
-    if (denX<1e-6f || denY<1e-6f) return false;
-    const float vx=(u[0]*dz-u[2]*dx)/denX, vy=(u[1]*dz-u[2]*dy)/denY;
-    if (!std::isfinite(vx) || !std::isfinite(vy)) return false;
+    float rateX,rateY;
+    if(!gimbalLeanRates(r,gyro,rateX,rateY))return false;
     const float dt=previousUs_ ? float(now-previousUs_)*1e-6f : 0;
+    if(dt==0){phaseLead_[0].prime(x);phaseLead_[1].prime(y);}
+    else if(!phaseLead_[0].update(g.phaseLead,x,dt)||!phaseLead_[1].update(g.phaseLead,y,dt))return false;
     previousUs_=now;
     // 启动立即对已确认目标纠偏；运行中改目标再按参考角速度限幅。
     if (dt==0) { reference_[0]=target_[0];reference_[1]=target_[1]; }
@@ -95,7 +92,7 @@ class ThrustTorqueControl {
     const float alpha=dt>0 ? dt/(dt+g.derivativeSeconds) : 1;
     // gimbalLean 的实物 X/Y 已交叉：X 使用 -upY，Y 使用 -upX。
     // 倾角导数必须同步交换，否则 D 项会变成交叉轴反馈而不是本轴阻尼。
-    rate_[0]+=alpha*(vy-rate_[0]);rate_[1]+=alpha*(vx-rate_[1]);
+    rate_[0]+=alpha*(rateX-rate_[0]);rate_[1]+=alpha*(rateY-rate_[1]);
     calculate(g,x,y,rate_[0],rate_[1],dt,sent,goal,esc);
     return true;
   }
@@ -104,6 +101,7 @@ class ThrustTorqueControl {
   float throttlePct=0, requestedNm[2]{}, allocatedNm[2]{};
   bool limited=false,travelLimited=false;
   bool rewinding() const { return rewindActive_; }
+  float phaseLeadOffset(int axis) const { return phaseLead_[axis].offset(); }
 
  private:
   static constexpr float RAD=0.0174532925199433f;
@@ -115,6 +113,7 @@ class ThrustTorqueControl {
   ThrustTorqueConfig config_{};
   float target_[2]{},reference_[2]{},rate_[2]{};
   uint64_t previousUs_=0;
+  PhaseLeadFeedback phaseLead_[2];
   bool rewindActive_=false;
   float estimatedAzimuthUs_=0,waitSeconds_=0;
 
@@ -131,7 +130,7 @@ class ThrustTorqueControl {
       const auto &gain=config_.gains[k];
       auto &t=terms[k];
       t.error=AnglePid::angleDifference(reference_[k],lean[k]);
-      t.p=gain.kp*t.error;
+      t.p=gain.kp*AnglePid::angleDifference(reference_[k],lean[k]+phaseLead_[k].offset());
       t.d=-gain.kd*speed[k];
       candidateI[k]=std::max(-capacity,std::min(capacity,t.i+gain.ki*t.error*dt));
       increment[k]=candidateI[k]-t.i;
@@ -230,6 +229,8 @@ class ThrustTorqueControl {
 
   bool allocateElevation(const GimbalConfig &g,float x,float y,float limit,float azimuth,const int sent[2],
                          int goal[2],float throttleCeiling,const TorqueEscStep *esc) {
+    // 力矩模式联合分配：基础油门下先改变俯仰，不足时再按平方模型提高油门。
+    // 方向未到位时由调用者把 throttleCeiling 限在基础值；不是普通误差联动公式。
     const float heading=(azimuth-g.azimuthZero)*RAD;
     const float basis[2]={std::cos(heading)*g.signX,std::sin(heading)*g.signY};
     const float thrustX=x*g.thrustSign,thrustY=y*g.thrustSign;
