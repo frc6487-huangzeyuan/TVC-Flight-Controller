@@ -63,6 +63,15 @@ int main() {
   float stopped[3]={},moving[3]={4,3,0};
   assert(control.update(g,10000,upright,stopped,sent,goal));
   assert(control.terms[0].p==2 && control.throttlePct==c.maximumPct && goal[1]>sent[1]);
+  {
+    ThrustTorqueControl intake;
+    assert(intake.configure(c)&&intake.setTarget(10,0));
+    auto intakeGeometry=g;intakeGeometry.thrustSign=-1;
+    int intakeSent[2]={1500,1500},intakeGoal[2]={1500,1500};
+    assert(intake.update(intakeGeometry,10000,upright,stopped,intakeSent,intakeGoal));
+    assert(intake.terms[0].p==2&&intakeGoal[1]<intakeSent[1]);
+    assert(intake.requestedNm[0]>0&&intake.allocatedNm[0]>0);
+  }
   assert(control.update(g,20000,upright,stopped,sent,goal));
   assert(control.terms[0].p>0 && control.terms[0].d==0 && goal[1]>sent[1]);
   assert(control.update(g,30000,upright,moving,sent,goal));
@@ -94,8 +103,13 @@ int main() {
   const ServoCalibration servo{1868,175,0,1};
   const int elevationCenter=GimbalPid::angleToUs(servo.elevationDeg,1);
   assert(ELEVATION_MIN_US==1315 && ELEVATION_MAX_US==1685);
-  assert(servo.outputUs(1,500,elevationCenter)==elevationCenter+185);
-  assert(servo.outputUs(1,2500,elevationCenter)==elevationCenter-185);
+  assert(ELEVATION_NEGATIVE_OUTPUT_DEFLECTION_US==278);
+  assert(ELEVATION_POSITIVE_OUTPUT_DEFLECTION_US==416);
+  assert(servo.outputUs(1,ELEVATION_MIN_US,elevationCenter)==ELEVATION_PHYSICAL_MAX_US);
+  assert(servo.outputUs(1,ELEVATION_MAX_US,elevationCenter)==ELEVATION_PHYSICAL_MIN_US);
+  const ServoCalibration fullPitch{1800,175,0,1};
+  assert(fullPitch.outputUs(1,GimbalPid::angleToUs(125,1),elevationCenter)==elevationCenter+111);
+  assert(fullPitch.outputUs(1,GimbalPid::angleToUs(145,1),elevationCenter)==elevationCenter-167);
   assert(servo.outputUs(1,2500,ELEVATION_PHYSICAL_MIN_US)==ELEVATION_PHYSICAL_MIN_US);
   // 电调尚未升速时，分配量反映 1505 µs，而不是尚未发出的目标值。
   auto request=c;

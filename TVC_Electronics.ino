@@ -1,4 +1,4 @@
-// 版本：tvc-gimbal-2.5.11
+// 版本：tvc-gimbal-2.5.21
 // TVC 实验平台：两路 MPU6050 都可以作为 PID 控制源，由网页明确切换。
 //   本 PCB 两块 MPU6050 共用主控 SDA9/SCL10。
 //   IMU1：AD0=GND，地址 0x68，INT=GPIO8；IMU2：AD0=3.3V，地址 0x69，INT=GPIO2。
@@ -106,8 +106,10 @@ int servoActual[2] = {defaultAzimuthCenterUs, SERVO_CENTER_US};
 bool cgServoEnabled = false;
 int cgServoUs = CG_SERVO_INITIAL_US, cgServoDirection = 0;
 uint32_t cgServoJogAt = 0;
+int8_t thrustDirection = 1; // +1 喷气，-1 吸气（扇叶安装导致推力反向）。
 int escStop = 0, escMin = 0, escMax = 0, escTarget = 0, escActual = 0;
 float autoZeroRoll = 0, autoZeroPitch = 0, autoErrorRoll = 0, autoErrorPitch = 0;
+float autoTargetX = 0, autoTargetY = 0; // 物理机体 X/Y 目标倾角，单位度。
 GimbalConfig initialGimbalConfig() {
   GimbalConfig c{{AUTO_PITCH_KP,AUTO_PITCH_KI,AUTO_PITCH_KD},
     {AUTO_ROLL_KP,AUTO_ROLL_KI,AUTO_ROLL_KD},
@@ -115,6 +117,7 @@ GimbalConfig initialGimbalConfig() {
     GIMBAL_AZIMUTH_ZERO_DEG,GIMBAL_VECTOR_X_SIGN,GIMBAL_VECTOR_Y_SIGN,
     SERVO_SLEW_US_PER_TICK,PID_MAX_TICK_GAP_US};
   c.model.enabled=AUTO_MODEL_ENABLED;
+  c.thrustSign=thrustDirection;
   for(int i=0;i<2;++i)c.model.bias[i]=AUTO_MODEL_BIAS[i];
   for(int i=0;i<4;++i){c.model.gravity[i]=AUTO_MODEL_GRAVITY[i];c.model.inverse[i]=AUTO_MODEL_INVERSE[i];}
   c.model.accelerationLimit=AUTO_MODEL_ACCEL_LIMIT;
@@ -134,7 +137,9 @@ void applyServoCalibration(const ServoCalibration &calibration) {
   GimbalConfig config=automaticPid.config();
   config.azimuthZero=GIMBAL_AZIMUTH_ZERO_DEG;
   config.travel=servoCalibration.commandTravel(servoCenterUs);
+  config.thrustSign=thrustDirection;
   automaticPid=GimbalPid(config);
+  autoTargetX=autoTargetY=0;
   servoActual[0]=servoTarget[0]=GimbalPid::angleToUs(config.azimuthZero,0);
   servoActual[1]=servoTarget[1]=SERVO_CENTER_US;
 }
@@ -143,11 +148,20 @@ void loadServoCalibration() {
   Preferences storage;
   ServoCalibration calibration=servoCalibration;
   ServoCalibration saved{};
+  bool migratePitchPositive=false;
   if(storage.begin("tvc-servo",true)){
     constexpr size_t legacySize=offsetof(ServoCalibration,travel);
-    if(storage.getBytesLength("cal-v7")==sizeof(saved)&&
+    if(storage.getBytesLength("cal-v9")==sizeof(saved)&&
+       storage.getBytes("cal-v9",&saved,sizeof(saved))==sizeof(saved)&&saved.valid()){
+      calibration=saved;
+    } else if(storage.getBytesLength("cal-v8")==sizeof(saved)&&
+       storage.getBytes("cal-v8",&saved,sizeof(saved))==sizeof(saved)&&saved.valid()){
+      calibration=saved;
+      migratePitchPositive=true;
+    } else if(storage.getBytesLength("cal-v7")==sizeof(saved)&&
        storage.getBytes("cal-v7",&saved,sizeof(saved))==sizeof(saved)&&saved.valid()){
       calibration=saved;
+      migratePitchPositive=true;
     } else {
       for(int version=6;version>=1;--version){
         char key[]="cal-v6";
@@ -162,13 +176,30 @@ void loadServoCalibration() {
     }
     storage.end();
   }
+  if(migratePitchPositive&&calibration.travel[1].valid(1)){
+    auto &range=calibration.travel[1];
+    const int previousMin=range.min,previousMax=range.max;
+    if(calibration.elevationReversed) {
+      const int target=std::max<int>(ELEVATION_PHYSICAL_MIN_US,range.zero-ELEVATION_POSITIVE_20_DEG_US);
+      if(range.min>target)range.min=target;
+    } else {
+      const int target=std::min<int>(ELEVATION_PHYSICAL_MAX_US,range.zero+ELEVATION_POSITIVE_20_DEG_US);
+      if(range.max<target)range.max=target;
+    }
+    if((range.min!=previousMin||range.max!=previousMax)&&saveServoCalibration(calibration)){
+      // 一次性迁移到 cal-v8，后续启动不会重复扩大。
+    }
+  }
   applyServoCalibration(calibration);
 }
 
 bool saveServoCalibration(const ServoCalibration &calibration) {
   Preferences storage;
   if(!storage.begin("tvc-servo",false))return false;
-  const bool saved=storage.putBytes("cal-v7",&calibration,sizeof(calibration))==sizeof(calibration);
+  const bool v9=storage.putBytes("cal-v9",&calibration,sizeof(calibration))==sizeof(calibration);
+  const bool v8=storage.putBytes("cal-v8",&calibration,sizeof(calibration))==sizeof(calibration);
+  const bool v7=storage.putBytes("cal-v7",&calibration,sizeof(calibration))==sizeof(calibration);
+  const bool saved=v9&&v8&&v7;
   storage.end();
   return saved;
 }
@@ -218,7 +249,7 @@ void stopCgServoOutput() {
   cgServoDirection=0;
   disablePulse(CG_SERVO_CHANNEL);
 }
-void stopOutputs() { ++epoch; autoMotorAllowed=false; stopServoOutput(); stopEscOutput(); stopCgServoOutput(); }
+void stopOutputs() { ++epoch; autoMotorAllowed=false; autoTargetX=autoTargetY=0; stopServoOutput(); stopEscOutput(); stopCgServoOutput(); }
 void latchFault(const char *reason) {
   if (!fault[0]) { fault = reason; stopOutputs(); }
 }
@@ -244,6 +275,7 @@ bool commandNeedsEpoch(const char *command) {
     !strcmp(command,"set_mode") || !strcmp(command,"calibrate") || !strcmp(command,"restore_calibration") || !strcmp(command,"mount_config") ||
     !strcmp(command,"world_zero") || !strcmp(command,"clear_fault") || !strcmp(command,"pid_config") ||
     !strcmp(command,"select_imu") || !strcmp(command,"tilt_throttle_config") || !strcmp(command,"servo_calibrate") ||
+    !strcmp(command,"thrust_direction") ||
     !strcmp(command,"torque_config") || !strcmp(command,"attitude_target") ||
     !strcmp(command,"servo_travel_start") || !strcmp(command,"servo_travel_step") || !strcmp(command,"servo_travel_jog") ||
     !strcmp(command,"servo_travel_zero") || !strcmp(command,"servo_travel_capture") || !strcmp(command,"servo_travel_save");
@@ -345,6 +377,7 @@ void invalidateGravityState() {
   attitude.invalidate();
   controlAttitude.invalidate();
   automaticPid.reset();
+  autoTargetX=autoTargetY=0;
   lastControlMeasurementUs=0;
 }
 
@@ -379,6 +412,7 @@ bool selectControlImuLocked(uint8_t source) {
   attitude=Attitude();controlAttitude=Attitude();
   correctionActive=false;lastControlMeasurementUs=0;
   autoZeroRoll=autoZeroPitch=autoErrorRoll=autoErrorPitch=0;
+  autoTargetX=autoTargetY=0;
   for(int i=0;i<3;++i){bodyA[i]=bodyG[i]=0;accelSum[i]=accelSumSq[i]=gyroSumSq[i]=0;}
   calibrationRejectedSamples=0;
   referenceTime=esp_timer_get_time();++referenceId;
@@ -407,6 +441,7 @@ void markGravityReady(uint64_t sampleTime) {
   auto e=attitude.euler();
   imu.roll=e.roll;imu.pitch=e.pitch;
   autoZeroRoll=autoZeroPitch=autoErrorRoll=autoErrorPitch=0;
+  autoTargetX=autoTargetY=0;
   automaticPid.reset();
   lastControlMeasurementUs=0;
 }
@@ -610,7 +645,7 @@ void safetyTask(void *) {
           else escTarget=esc.targetUs(thrustTorque.throttlePct);
         } else if (autoEnabled && servoEnabled) {
           if(!gimbalTiltValid)latchFault("ATTITUDE_INVALID");
-          else if (automaticPid.update(nowUs,autoErrorPitch,autoErrorRoll,
+          else if (automaticPid.updateTargeted(nowUs,autoTargetX,autoTargetY,autoErrorPitch,autoErrorRoll,
                                   servoActual,servoTarget,newMeasurement&&ageUs<=IMU_FRESH_US)==GimbalPid::INVALID)
             latchFault("PID_INVALID");
         }
@@ -633,8 +668,13 @@ void safetyTask(void *) {
       if(tiltThrottleEnabled){
         if(!autoEnabled||!servoEnabled||!escArmed||fault[0]||!gimbalTiltValid)stopEscOutput();
         else {
-          const auto r=controlAttitude.rotation();
-          if(!tiltThrottle.update(nowUs,r.m[2][2],imuFresh(nowUs),outwardTiltRateDps(r.m[2],bodyG)))
+          const float errorX=autoTargetX-autoErrorPitch,errorY=autoTargetY-autoErrorRoll;
+          const float errorMagnitude=std::hypot(errorX,errorY);
+          const float rateX=automaticPid.x().measurementRate();
+          const float rateY=automaticPid.y().measurementRate();
+          const float errorRate=errorMagnitude>.15f?
+            -(errorX*rateX+errorY*rateY)/errorMagnitude:0;
+          if(!tiltThrottle.updateTarget(nowUs,errorMagnitude,errorRate,imuFresh(nowUs)))
             latchFault("THROTTLE_INVALID");
           else escTarget=tiltThrottle.pulse(escStop,escMax);
         }
@@ -691,7 +731,7 @@ bool readMountVector(JsonArrayConst values,float result[3]) {
   for(int i=0;i<3;++i){
     if(!values[i].is<float>())return false;
     result[i]=values[i].as<float>();
-    if(!isfinite(result[i]))return false;
+    if(!std::isfinite(result[i]))return false;
   }
   return true;
 }
@@ -704,13 +744,18 @@ const char *saveGuidedMount(JsonVariantConst doc) {
   if(!integerIn(doc["source_id"],SOURCE_IMU1,SOURCE_IMU2)||doc["source_id"].as<int>()!=controlSource)
     return "INVALID_IMU_SOURCE";
   GravityReference proposed{};
-  float leaned[3],outward[3];
-  if(!integerIn(doc["direction"],0,3)||
-     !readMountVector(doc["upright"].as<JsonArrayConst>(),proposed.up)||
-     !readMountVector(doc["leaned"].as<JsonArrayConst>(),leaned)||
-     !readMountVector(doc["bias"].as<JsonArrayConst>(),proposed.bias)||
-     !guidedMountOutward(proposed.up,leaned,doc["direction"].as<int>(),outward))return "MOUNT_POSE_RANGE";
+  const auto poses=doc["leaned"].as<JsonArrayConst>();
+  if(poses.size()!=4)return "MOUNT_FOUR_POSES_REQUIRED";
+  if(!readMountVector(doc["upright"].as<JsonArrayConst>(),proposed.up)||
+     !readMountVector(doc["bias"].as<JsonArrayConst>(),proposed.bias))return "MOUNT_POSE_RANGE";
   for(float bias:proposed.bias)if(fabsf(bias)>=15)return "MOUNT_POSE_RANGE";
+  float axes[4][3],outward[3];
+  for(int direction=0;direction<4;++direction){
+    float leaned[3];
+    if(!readMountVector(poses[direction].as<JsonArrayConst>(),leaned)||
+       !guidedMountOutward(proposed.up,leaned,direction,axes[direction]))return "MOUNT_POSE_RANGE";
+  }
+  if(!combineGuidedMountDirections(axes,outward))return "MOUNT_DIRECTIONS_INCONSISTENT";
   // 仅在返回第一次采样的竖直姿态且保持静止时提交。
   const float norm=std::sqrt(dotMountVector(imu.a,imu.a));
   if(norm<.85f||norm>1.15f||dotMountVector(proposed.up,imu.a)<
@@ -818,6 +863,21 @@ void handleFrame(char *line, int source) {
       reason="SERVO_TRAVEL_ACTIVE";
     else if(!strcmp(command,"clear_fault")) {
       if(!servoEnabled && !escArmed && !escArming){fault="";stopOutputs();ok=true;reason="CLEARED";}else reason="STOP_OUTPUTS_FIRST";
+    } else if(!strcmp(command,"thrust_direction")) {
+      if(!doc["mode"].is<const char*>())reason="THRUST_DIRECTION";
+      else if(servoEnabled||cgServoEnabled||escArmed||escArming||calibrating)reason="STOP_OUTPUTS_FIRST";
+      else {
+        const char *mode=doc["mode"].as<const char*>();
+        bool validDirection=!strcmp(mode,"EXHAUST")||!strcmp(mode,"INTAKE");
+        if(validDirection){
+          thrustDirection=!strcmp(mode,"EXHAUST")?1:-1;
+          GimbalConfig config=automaticPid.config();
+          config.thrustSign=thrustDirection;
+          automaticPid=GimbalPid(config);
+          autoTargetX=autoTargetY=0;
+          ++configRevision;++epoch;ok=true;reason="THRUST_DIRECTION_SET";
+        } else reason="THRUST_DIRECTION";
+      }
     } else if(!strcmp(command,"set_mode")) {
       if(!doc["mode"].is<const char*>())reason="INVALID_MODE";
       else if(!strcmp(doc["mode"].as<const char*>(),"ATTITUDE")) {
@@ -922,13 +982,22 @@ void handleFrame(char *line, int source) {
         else{++epoch;ok=true;reason="TORQUE_CONFIGURED";}
       }
     } else if(!strcmp(command,"attitude_target")) {
+      const float targetX=doc["x_deg"]|NAN,targetY=doc["y_deg"]|NAN;
       if(operatingMode!=MODE_ATTITUDE)reason="MODE_LOCKED";
       else if(!ready || !worldReady || !gimbalTiltValid)reason="NOT_READY";
-      else if((escArmed||escArming)&&!torquePrepared)reason="STOP_ESC_FIRST";
       else if(torquePrepared&&!torqueActive)reason="TORQUE_NOT_ACTIVE";
-      else if(!doc["x_deg"].is<float>() || !doc["y_deg"].is<float>() ||
-              !thrustTorque.setTarget(doc["x_deg"].as<float>(),doc["y_deg"].as<float>()))reason="TARGET_RANGE";
-      else{++epoch;ok=true;reason="TARGET_ACCEPTED";}
+      else if(!isfinite(targetX)||!isfinite(targetY)||
+              fabsf(targetX)>ThrustTorqueControl::TARGET_LIMIT_DEG||
+              fabsf(targetY)>ThrustTorqueControl::TARGET_LIMIT_DEG)reason="TARGET_RANGE";
+      else if(torqueActive) {
+        if(!thrustTorque.setTarget(targetX,targetY))reason="TARGET_RANGE";
+        else{++epoch;ok=true;reason="TARGET_ACCEPTED";}
+      } else if(!autoEnabled||!servoEnabled)reason="TARGET_NOT_READY";
+      else {
+        autoTargetX=targetX;autoTargetY=targetY;
+        automaticPid.reset();
+        ok=true;reason="TARGET_ACCEPTED";
+      }
     } else if(!strcmp(command,"servo_enable")) {
       if(operatingMode!=MODE_MANUAL)reason="MODE_LOCKED";
       else if(ready && !servoEnabled){automaticPid.reset();autoEnabled=false;++epoch;enableServosAtCenter();ok=true;reason="SERVO_ENABLED";}else reason="NOT_READY";
@@ -939,9 +1008,9 @@ void handleFrame(char *line, int source) {
       if(operatingMode!=MODE_MANUAL)reason="MODE_LOCKED";
       else if(!ready || !servoEnabled)reason="NOT_READY";
       else if(!doc["epoch"].is<uint32_t>() || doc["epoch"].as<uint32_t>()!=epoch)reason="OLD_EPOCH";
-      else if(!integerIn(doc["x"],std::min<int>(SERVO_MIN_US,automaticPid.config().travel.low[0]),
-                                  std::max<int>(SERVO_MAX_US,automaticPid.config().travel.high[0])))reason="RANGE";
-      else if(!integerIn(doc["y"],ELEVATION_MIN_US,ELEVATION_MAX_US))reason="ELEVATION_LIMIT";
+      else if(!integerIn(doc["x"],automaticPid.config().travel.low[0],
+                                  automaticPid.config().travel.high[0]))reason="AZIMUTH_LIMIT";
+      else if(!integerIn(doc["y"],automaticPid.config().travel.low[1],automaticPid.config().travel.high[1]))reason="ELEVATION_LIMIT";
       else{servoTarget[0]=doc["x"];servoTarget[1]=doc["y"];ok=true;reason="SERVO_ACCEPTED";}
     } else if(!strcmp(command,"cg_servo_enable")) {
       if(escArmed||escArming)reason="STOP_ESC_FIRST";
@@ -1045,7 +1114,7 @@ void handleFrame(char *line, int source) {
       else if(doc["tilt_throttle"].as<bool>()&&(!autoMotorAllowed||!escArmed||escArming||!escConfigured||!tiltThrottle.valid()))reason="THROTTLE_NOT_READY";
       else{tiltThrottle.reset();tiltThrottleEnabled=doc["tilt_throttle"].as<bool>();++epoch;
         if(useTorque&&!torqueActive){thrustTorque.reset();torqueActive=true;}
-        if(!autoEnabled){automaticPid.reset();autoEnabled=true;if(!servoEnabled)enableServosAtCenter();}
+        if(!autoEnabled){autoTargetX=autoTargetY=0;automaticPid.reset();autoEnabled=true;if(!servoEnabled)enableServosAtCenter();}
         ok=true;reason="AUTO_ENABLED";}
     } else if(!strcmp(command,"auto_disable")) {
       if(operatingMode!=MODE_ATTITUDE)reason="MODE_LOCKED";
@@ -1134,18 +1203,36 @@ void telemetry() {
   auto cgServo=outputs.createNestedObject("cg_servo");
   cgServo["enabled"]=cgServoEnabled;
   cgServo["command_us"]=cgServoUs;
+  cgServo["min_us"]=CG_SERVO_MIN_US;
   cgServo["max_us"]=CG_SERVO_MAX_US;
   cgServo["direction"]=cgServoDirection;
   outputs["esc_configured"]=escConfigured;outputs["esc_armed"]=escArmed;outputs["esc_arming"]=escArming;outputs["esc_us"]=escActual;
   outputs["esc_signal_enabled"]=escSignalEnabled;
   outputs["esc_stop_us"]=escStop;outputs["esc_min_us"]=escMin;outputs["esc_max_us"]=escMax;
   auto control=doc.createNestedObject("control");control["auto_enabled"]=autoEnabled;control["auto_motor_allowed"]=autoMotorAllowed;
+  control["thrust_direction"]=thrustDirection>0?"EXHAUST":"INTAKE";
+  control["thrust_sign"]=thrustDirection;
   control["preposition_active"]=false; // 协议 10 的旧客户端仍依赖此字段。
   control["source_id"]=controlSource;
   control["source_address"]=controlSourceAddress(controlSource);
   control["source_label"]=controlSourceLabel(controlSource);
-  auto error=control.createNestedArray("error_deg");error.add(autoErrorRoll);error.add(autoErrorPitch);
+  // Studio 的 X/Y 趋势采用用户实物标记方向，内部 PID 坐标不随之改变。
+  auto error=control.createNestedArray("error_deg");
+  error.add(GIMBAL_DISPLAY_Y_SIGN*autoErrorRoll);
+  error.add(GIMBAL_DISPLAY_X_SIGN*autoErrorPitch);
   auto zero=control.createNestedArray("zero_deg");zero.add(autoZeroRoll);zero.add(autoZeroPitch);
+  const bool targetActive=torqueActive||(autoEnabled&&servoEnabled);
+  const float targetX=torqueActive?thrustTorque.target()[0]:autoTargetX;
+  const float targetY=torqueActive?thrustTorque.target()[1]:autoTargetY;
+  control["tilt_target_active"]=targetActive;
+  control["tilt_target_mode"]=torqueActive?"THRUST_TORQUE":"VECTOR_PID";
+  auto targetTilt=control.createNestedArray("tilt_target_deg");
+  targetTilt.add(targetActive?targetX:0);targetTilt.add(targetActive?targetY:0);
+  const float targetErrorX=targetActive?targetX-autoErrorPitch:0;
+  const float targetErrorY=targetActive?targetY-autoErrorRoll:0;
+  auto targetError=control.createNestedArray("tilt_target_error_deg");
+  targetError.add(targetErrorX);targetError.add(targetErrorY);
+  control["tilt_target_reached"]=targetActive&&std::hypot(targetErrorX,targetErrorY)<=1.0f;
   control["algorithm"]=torqueActive?"THRUST_TORQUE":"VECTOR_PID";control["geometry"]="AZIMUTH_ELEVATION";
   auto torque=control["thrust_torque"].to<JsonObject>();
   torque["active"]=torqueActive;torque["prepared"]=torquePrepared;
@@ -1157,16 +1244,18 @@ void telemetry() {
   auto lean=torque["lean_deg"].to<JsonArray>();
   auto demand=torque["requested_nm"].to<JsonArray>();
   auto allocated=torque["allocated_nm"].to<JsonArray>();
-  lean.add(autoErrorPitch);lean.add(autoErrorRoll);
+  lean.add(GIMBAL_DISPLAY_X_SIGN*autoErrorPitch);
+  lean.add(GIMBAL_DISPLAY_Y_SIGN*autoErrorRoll);
   for(int k=0;k<2;++k){
     target.add(thrustTorque.target()[k]);demand.add(thrustTorque.requestedNm[k]);allocated.add(thrustTorque.allocatedNm[k]);
   }
   control["mount_ready"]=mountingCalibrated;control["tilt_valid"]=gimbalTiltValid;
   control["gravity_reference"]=savedGravityReference?"MANUAL":"DEFAULT";
-  control["mount_method"]="GUIDED_TILT";
+  control["mount_method"]="GUIDED_TILT_4";
   control["mount_reference_ready"]=guidedMount;
   control["mount_yaw_deg"]=controlMountYawDeg(controlSource);
   auto ranges=outputs.createNestedArray("servo_range_deg");ranges.add(360);ranges.add(270);
+  auto physicalRanges=outputs.createNestedArray("servo_output_range_deg");physicalRanges.add(360);physicalRanges.add(180);
   const auto &commandTravel=automaticPid.config().travel;
   auto azimuthLimits=outputs.createNestedArray("azimuth_limits_deg");
   azimuthLimits.add(GimbalPid::usToAngle(commandTravel.low[0],0));
@@ -1176,7 +1265,7 @@ void telemetry() {
   elevationLimits.add(commandTravel.calibrated?GimbalPid::usToAngle(commandTravel.high[1],1):ELEVATION_MAX_DEG);
   auto throttle=control.createNestedObject("tilt_throttle");
   throttle["enabled"]=tiltThrottleEnabled;throttle["tilt_deg"]=tiltThrottle.tilt;throttle["target_pct"]=tiltThrottle.requested;throttle["output_pct"]=tiltThrottle.percent;
-  throttle["rate_dps"]=tiltThrottle.rate;throttle["rate_mode"]="OUTWARD";throttle["rate_gain_pct_dps"]=tiltThrottle.config.rateGain;
+  throttle["rate_dps"]=tiltThrottle.rate;throttle["rate_mode"]="TARGET_ERROR";throttle["rate_gain_pct_dps"]=tiltThrottle.config.rateGain;
   throttle["base_pct"]=tiltThrottle.config.base;throttle["gain_pct_deg"]=tiltThrottle.config.gain;throttle["max_pct"]=tiltThrottle.config.maximum;throttle["deadband_deg"]=tiltThrottle.config.deadband;throttle["ramp_pct_s"]=tiltThrottle.config.ramp;
   auto angles=outputs.createNestedArray("servo_deg");for(int k=0;k<2;++k)angles.add(GimbalPid::usToAngle(servoActual[k],k));
   const auto &cfg=automaticPid.config();

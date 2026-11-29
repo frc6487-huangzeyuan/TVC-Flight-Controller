@@ -25,9 +25,21 @@ class TiltThrottle {
     if(!valid()||!std::isfinite(bodyZWorldZ)||!std::isfinite(tiltRateDps)||tiltRateDps<0||!now)return false;
     const float z=bodyZWorldZ<-1?-1:bodyZWorldZ>1?1:bodyZWorldZ;
     tilt=std::acos(z)*57.29577951308232f;
-    rate=tiltRateDps;
-    const float error=tilt>config.deadband?tilt-config.deadband:0;
-    requested=std::fmin(config.maximum,config.base+config.gain*error+config.rateGain*rate);
+    return updateMagnitude(now,tilt,tiltRateDps,fresh);
+  }
+  // 目标跟踪版：errorDeg=|目标-实测|，errorRate 为正表示误差扩大，负表示正在收敛。
+  bool updateTarget(uint64_t now,float errorDeg,float errorRateDps,bool fresh){
+    if(!std::isfinite(errorDeg)||errorDeg<0||!std::isfinite(errorRateDps)||!now)return false;
+    tilt=errorDeg;
+    return updateMagnitude(now,errorDeg,errorRateDps,fresh);
+  }
+ private:
+  bool updateMagnitude(uint64_t now,float errorDeg,float errorRateDps,bool fresh){
+    if(!valid())return false;
+    rate=errorRateDps;
+    const float error=errorDeg>config.deadband?errorDeg-config.deadband:0;
+    requested=std::fmax(0.0f,std::fmin(config.maximum,
+      config.base+config.gain*error+config.rateGain*errorRateDps));
     if(!previousUs_){previousUs_=now;return true;}
     if(now<previousUs_||now-previousUs_>50000)return false;
     const float step=config.ramp*float(now-previousUs_)/1e6f;
@@ -36,6 +48,7 @@ class TiltThrottle {
     percent+=std::fmax(-step,std::fmin(step,target-percent));
     previousUs_=now;return true;
   }
+ public:
   int pulse(int stop,int forwardMax)const{return int(std::lround(stop+(forwardMax-stop)*percent/100.0f));}
  private:
   uint64_t previousUs_=0;

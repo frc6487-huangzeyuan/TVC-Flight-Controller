@@ -54,7 +54,7 @@ constexpr uint32_t IMU_FRESH_US = 50000;           // 50ms 内视为实时测量
 constexpr uint32_t HISTORY_PREDICTION_US = 150000; // 缺帧后最多外推 150ms，再保持估计姿态
 constexpr uint32_t IMU_TIMEOUT_US = 2000000;       // 已有有效样本允许使用历史，连续 2 秒无有效样本才停输出
 constexpr uint32_t PID_MAX_TICK_GAP_US = 50000;    // 控制任务本身的运行周期限制，与测量过期不是同一概念
-// GPIO4：360°位置舵机，控制方位；GPIO5：270°双轴位置舵机，控制俯仰。
+// GPIO4：360°位置舵机，控制方位；GPIO5：180°位置舵机，控制俯仰。
 // 双轴指同一舵机的同轴输出，并不增加一个独立控制自由度。
 // 500～2500us 暂按标称全行程映射，需按实际型号核对。
 constexpr uint16_t SERVO_MIN_US = 500;
@@ -76,10 +76,10 @@ constexpr bool ELEVATION_SERVO_REVERSED = true; // 尚未保存标定时的默�
 // 保留原常量命名：PITCH 配置 X 向，ROLL 配置 Y 向。默认值未经过实物调参。
 constexpr float AUTO_PITCH_KP = 0.6f;
 constexpr float AUTO_PITCH_KI = 0.0f;
-constexpr float AUTO_PITCH_KD = 0.03f;
+constexpr float AUTO_PITCH_KD = 0.12f; // 提高角速度阻尼，抑制目标附近的反复摆动。
 constexpr float AUTO_ROLL_KP = 0.6f;
 constexpr float AUTO_ROLL_KI = 0.0f;
-constexpr float AUTO_ROLL_KD = 0.03f;
+constexpr float AUTO_ROLL_KD = 0.12f;
 constexpr float AUTO_MAX_CORRECTION_DEG = 15.0f;
 constexpr float AUTO_INTEGRAL_LIMIT_DEG = 3.0f;
 constexpr float AUTO_D_FILTER_SECONDS = 0.03f;
@@ -97,12 +97,15 @@ constexpr uint32_t PWM_HZ = 50;
 constexpr uint8_t PWM_BITS = 14;
 constexpr uint32_t SERIAL_BAUD = 460800;
 constexpr uint8_t PROTOCOL_VERSION = 10;
-constexpr char FW_VERSION[] = "tvc-gimbal-2.5.11";
+constexpr char FW_VERSION[] = "tvc-gimbal-2.5.21";
 constexpr float GIMBAL_AZIMUTH_ZERO_DEG = 180.0f; // 几何方位零位。
 constexpr uint16_t DEFAULT_AZIMUTH_SERVO_CENTER_TENTHS=1868;
 constexpr uint16_t DEFAULT_ELEVATION_SERVO_CENTER_DEG=175;
 constexpr float GIMBAL_VECTOR_X_SIGN = 1.0f;
-constexpr float GIMBAL_VECTOR_Y_SIGN = -1.0f; // 按实物回正方向修正机体 Y 轴纠偏。
+constexpr float GIMBAL_VECTOR_Y_SIGN = -1.0f; // 实物回正方向，X/Y 交叉修正已在倾角源处理。
+// 显示沿用倾角源交换后的同一 X/Y 坐标，不再额外反号。
+constexpr float GIMBAL_DISPLAY_X_SIGN = 1.0f;
+constexpr float GIMBAL_DISPLAY_Y_SIGN = 1.0f;
 // 用户提供的竖直静置读数，单位 g。归一化后作为两路默认安装参考。
 struct GravityReference {float up[3];float bias[3];};
 constexpr float IMU1_DEFAULT_UP_G[3]={0.18f,0.12f,0.95f};

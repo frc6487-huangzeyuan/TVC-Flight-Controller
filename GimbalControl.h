@@ -74,6 +74,19 @@ inline bool guidedMountOutward(const float upright[3],const float leaned[3],int 
   return true;
 }
 
+// 每次试倾都独立推算机体 +X。相反倾向应抵消符号，X/Y 应构成右手基底。
+inline bool combineGuidedMountDirections(const float axes[4][3],float outward[3]) {
+  constexpr float agreement=0.93969262f; // cos(20°)，限制任意两次推算的方向差。
+  for(int i=0;i<4;++i){
+    for(int j=0;j<i;++j)if(dotMountVector(axes[i],axes[j])<agreement)return false;
+  }
+  for(int k=0;k<3;++k)
+    outward[k]=axes[0][k]+axes[1][k]+axes[2][k]+axes[3][k];
+  const float norm=std::sqrt(dotMountVector(outward,outward));
+  for(int k=0;k<3;++k)outward[k]/=norm;
+  return true;
+}
+
 // 用“世界竖直方向在机体中的分量”计算两向倾斜，竖直姿态没有欧拉航向奇异点。
 // 绕箭体自身 Z 轴的自旋不属于这两路云台能独立控制的自由度。
 inline bool gimbalLean(const AttitudeMatrix &r, float &x, float &y) {
@@ -81,8 +94,11 @@ inline bool gimbalLean(const AttitudeMatrix &r, float &x, float &y) {
       !std::isfinite(r.m[2][2])) return false;
   // 遥测也使用此角度表达；闭环在 gimbalControlUpright 另行校验适用范围。
   constexpr float degrees=57.29577951308232f;
-  x=std::atan2(-r.m[2][0],r.m[2][2])*degrees;
-  y=std::atan2(-r.m[2][1],r.m[2][2])*degrees;
+  // 实物 X/Y 标记相对固件原轴定义交叉，交换一次后供控制与遥测共用。
+  const float measuredX=std::atan2(-r.m[2][0],r.m[2][2])*degrees;
+  const float measuredY=std::atan2(-r.m[2][1],r.m[2][2])*degrees;
+  x=measuredY;
+  y=measuredX;
   return true;
 }
 
@@ -117,9 +133,10 @@ struct GimbalConfig {
   GimbalModel model{};
   GimbalTravel travel{};
   float trim[2]={0,0}; // 非模型角度 PID 的实测配平偏转向量，单位度。
+  float thrustSign=1.0f; // +1 喷气，-1 吸气；仅改变控制分配，不反转电调。
 };
 
-// 方位位置舵机 0..360°；俯仰位置舵机 0..270°、135°为无偏转。
+// 协议逻辑刻度：方位 0..360°、俯仰 0..270°且 135°为中位；实体俯仰舵机为 180°。
 // 脉宽 500..2500us 是需要按实际舵机规格核对的映射，actualUs 只表示已发送指令。
 class GimbalPid {
  public:
@@ -133,11 +150,13 @@ class GimbalPid {
       std::hypot(config_.trim[0],config_.trim[1])<=std::min(config_.limit,ELEVATION_MAX_DEFLECTION_DEG) &&
       config_.azimuthZero>=0 && config_.azimuthZero<=360 &&
       (config_.signX==1 || config_.signX==-1) && (config_.signY==1 || config_.signY==-1) &&
+      (config_.thrustSign==1 || config_.thrustSign==-1) &&
       config_.stepUs>0 && config_.maxGapUs>=100 && config_.maxGapUs<=50000;
   }
   void reset() {
     x_.reset();y_.reset();sampleUs_=0;dt_=0;limited_=false;
     residual_[0]=residual_[1]=0;
+    trackingDirection_=false;
   }
   const AnglePid &x() const { return x_; }
   const AnglePid &y() const { return y_; }
@@ -166,9 +185,12 @@ class GimbalPid {
       const auto &m=c.model;
       const float ax=ux-m.gravity[0]*leanX-m.gravity[1]*leanY;
       const float ay=uy-m.gravity[2]*leanX-m.gravity[3]*leanY;
-      vx=m.bias[0]+m.inverse[0]*ax+m.inverse[1]*ay;
-      vy=m.bias[1]+m.inverse[2]*ax+m.inverse[3]*ay;
-    } else { vx=c.signX*ux+c.trim[0];vy=c.signY*uy+c.trim[1]; }
+      vx=c.thrustSign*(m.bias[0]+m.inverse[0]*ax+m.inverse[1]*ay);
+      vy=c.thrustSign*(m.bias[1]+m.inverse[2]*ax+m.inverse[3]*ay);
+    } else {
+      vx=c.thrustSign*(c.signX*ux+c.trim[0]);
+      vy=c.thrustSign*(c.signY*uy+c.trim[1]);
+    }
   }
   static void initialVector(const GimbalConfig &c,float x,float y,float &vx,float &vy) {
     const float limit=controlLimit(c);
@@ -244,7 +266,17 @@ class GimbalPid {
 
   Result update(uint64_t sampleUs,float leanX,float leanY,
                 const int actualUs[2],int targetUs[2],bool allowIntegral=true) {
-    if(!configurationValid() || !sampleUs || !std::isfinite(leanX) || !std::isfinite(leanY)) return INVALID;
+    return updateTargeted(sampleUs,0,0,leanX,leanY,actualUs,targetUs,allowIntegral);
+  }
+
+  // 与 update() 相同，但允许指定物理机体 X/Y 目标倾角。
+  // 现有调用保持默认目标 0°；目标值本身由命令层限制。
+  Result updateTargeted(uint64_t sampleUs,float targetX,float targetY,
+                        float leanX,float leanY,const int actualUs[2],
+                        int targetUs[2],bool allowIntegral=true) {
+    if(!configurationValid() || !sampleUs ||
+       !std::isfinite(targetX) || !std::isfinite(targetY) ||
+       !std::isfinite(leanX) || !std::isfinite(leanY)) return INVALID;
     for(int k=0;k<2;++k)
       if(config_.travel.calibrated?actualUs[k]!=config_.travel.clamp(k,actualUs[k]):
                                   (actualUs[k]<500 || actualUs[k]>2500))return INVALID;
@@ -256,8 +288,8 @@ class GimbalPid {
     dt_=float(elapsed)/1e6f;
     const float control=controlLimit(config_);
     const bool canIntegrate=allowIntegral && (!config_.model.enabled || !limited_);
-    if(!x_.update(0,leanX,dt_,-control,control,canIntegrate,residual_[0]) ||
-       !y_.update(0,leanY,dt_,-control,control,canIntegrate,residual_[1])) return INVALID;
+    if(!x_.update(targetX,leanX,dt_,-control,control,canIntegrate,residual_[0]) ||
+       !y_.update(targetY,leanY,dt_,-control,control,canIntegrate,residual_[1])) return INVALID;
     float vx,vy;
     correctionVector(config_,leanX,leanY,x_.terms().output,y_.terms().output,vx,vy);
     if(!std::isfinite(vx)||!std::isfinite(vy))return INVALID;
@@ -272,10 +304,14 @@ class GimbalPid {
     const float correctionMagnitude=std::hypot(vx,vy);
     constexpr float RAD=.0174532925199433f;
     const float heading=(current-config_.azimuthZero)*RAD;
-    if(correctionMagnitude<.15f) {
+    // 竖直附近保留方位和俯仰中位。1°进入、0.5°退出可避免噪声
+    // 让二维向量方向在零附近绕圈，从而反复选择方位等效解。
+    if(correctionMagnitude<(trackingDirection_?0.5f:1.0f)) {
+      trackingDirection_=false;
       azimuth=current;
-      elevation=ELEVATION_CENTER_DEG+vx*std::cos(heading)+vy*std::sin(heading);
+      elevation=ELEVATION_CENTER_DEG;
     } else {
+      trackingDirection_=true;
       saturated=correctionAngles(config_,vx,vy,current,azimuth,elevation)||saturated;
     }
     // 转向过程中，只施加期望纠偏在当前已发送方位上的分量。
@@ -313,4 +349,5 @@ class GimbalPid {
   uint64_t sampleUs_;
   float dt_;
   bool limited_;
+  bool trackingDirection_;
 };

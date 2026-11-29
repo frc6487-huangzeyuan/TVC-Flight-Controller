@@ -72,7 +72,8 @@ struct ServoCalibration {
   ServoTravelRange outputRange(int channel,int centerUs) const {
     int physicalLow=servoLowerUs(channel),physicalHigh=servoUpperUs(channel);
     if(channel==1) {
-      const int minUs=centerUs-ELEVATION_DEFLECTION_US,maxUs=centerUs+ELEVATION_DEFLECTION_US;
+      const int minUs=centerUs-ELEVATION_POSITIVE_OUTPUT_DEFLECTION_US;
+      const int maxUs=centerUs+ELEVATION_NEGATIVE_OUTPUT_DEFLECTION_US;
       physicalLow=minUs<ELEVATION_PHYSICAL_MIN_US?ELEVATION_PHYSICAL_MIN_US:minUs;
       physicalHigh=maxUs>ELEVATION_PHYSICAL_MAX_US?ELEVATION_PHYSICAL_MAX_US:maxUs;
     }
@@ -99,11 +100,18 @@ struct ServoCalibration {
       if(axis==0 && !travel[axis].valid(axis))continue;
       const auto range=outputRange(axis,centerUs[axis]);
       const int sense=direction(axis);
-      result.low[axis]=1500+sense*((sense>0?range.min:range.max)-centerUs[axis]);
-      result.high[axis]=1500+sense*((sense>0?range.max:range.min)-centerUs[axis]);
+      const int lowOffset=(sense>0?range.min:range.max)-centerUs[axis];
+      const int highOffset=(sense>0?range.max:range.min)-centerUs[axis];
+      result.low[axis]=1500+(axis==1?pitchLogicalOffset(sense*lowOffset):sense*lowOffset);
+      result.high[axis]=1500+(axis==1?pitchLogicalOffset(sense*highOffset):sense*highOffset);
       result.calibrated |= travel[axis].valid(axis) ||
           result.low[axis]!=servoLowerUs(axis) || result.high[axis]!=servoUpperUs(axis);
     }
+    // 先计算原标定可达范围，再与用户指定的半圈取交集。
+    // 标定端点及 outputUs 的物理换算保持原样，窄行程不会被拉伸。
+    if(result.low[0]<AZIMUTH_COMMAND_MIN_US)result.low[0]=AZIMUTH_COMMAND_MIN_US;
+    if(result.high[0]>AZIMUTH_COMMAND_MAX_US)result.high[0]=AZIMUTH_COMMAND_MAX_US;
+    result.calibrated=true; // 未保存三点时也必须走受限等效解分配。
     return result;
   }
 
@@ -113,7 +121,9 @@ struct ServoCalibration {
     const int low=servoLowerUs(channel),high=servoUpperUs(channel);
     const int sense=direction(channel);
     if(channel==1 || travel[channel].valid(channel)) {
-      const int physical=centerUs+sense*(commandUs-1500);
+      const int logicalOffset=commandUs-1500;
+      const int offset=channel==1?pitchOutputOffset(logicalOffset):logicalOffset;
+      const int physical=centerUs+sense*offset;
       return physical<range.min?range.min:physical>range.max?range.max:physical;
     }
     const int offset=sense*(limitServoUs(channel,commandUs)-1500);
@@ -121,5 +131,13 @@ struct ServoCalibration {
     const int outputSpan=offset<0?centerUs-range.min:range.max-centerUs;
     const int magnitude=((offset<0?-offset:offset)*outputSpan+inputSpan/2)/inputSpan;
     return centerUs+(offset<0?-magnitude:magnitude);
+  }
+
+ private:
+  static int pitchOutputOffset(int logicalOffset) {
+    return logicalOffset>=0?(logicalOffset*9+2)/4:-((-logicalOffset*3+1)/2);
+  }
+  static int pitchLogicalOffset(int outputOffset) {
+    return outputOffset>=0?(outputOffset*4+4)/9:-((-outputOffset*2+1)/3);
   }
 };

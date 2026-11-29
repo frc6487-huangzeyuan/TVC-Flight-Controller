@@ -2,7 +2,7 @@
 // 这是 TVC_Electronics 工程的一个标签页，不是另一块主控的独立程序。
 // 不要单独运行本文件，也不要直接调用 pulse() 绕过主程序的控制条件。
 //
-// 通道 0 → GPIO4 → 360°方位位置舵机；通道 1 → GPIO5 → 270°俯仰位置舵机。
+// 通道 0 → GPIO4 → 360°方位位置舵机；通道 1 → GPIO5 → 180°俯仰位置舵机。
 // 通道 2 → GPIO6 → 电调细信号线；电调信号地需与 ESP32 的 GND 共地。
 // 通道 3 → GPIO7 → 可动重心位置舵机；独立于云台方向标定。
 // 电调的 U/V/W 三根粗线接电机，不能接到 ESP32 的 GPIO。
@@ -19,7 +19,8 @@ bool pwmAttached[CG_SERVO_CHANNEL + 1] = {};
 
 int pwmPin(int channel) { return PWM_PINS[channel]; }
 int servoOutputUs(int channel, int commandUs) {
-  const int output=servoCalibration.outputUs(channel,commandUs,servoCenterUs[channel]);
+  const int bounded=automaticPid.config().travel.clamp(channel,commandUs);
+  const int output=servoCalibration.outputUs(channel,bounded,servoCenterUs[channel]);
   if(channel==1)return constrain(output,ELEVATION_PHYSICAL_MIN_US,ELEVATION_PHYSICAL_MAX_US);
   return limitServoUs(channel,output);
 }

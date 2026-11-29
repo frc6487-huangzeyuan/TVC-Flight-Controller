@@ -21,6 +21,7 @@ class AnglePid {
   }
   const PidTerms &terms() const { return terms_; }
   PidGains gains() const { return gains_; }
+  float measurementRate() const { return filteredRate_; }
 
   bool configurationValid() const {
     return finite(gains_.kp) && finite(gains_.ki) && finite(gains_.kd) &&

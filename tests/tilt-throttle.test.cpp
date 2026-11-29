@@ -21,9 +21,19 @@ int main(){
   expect(std::fabs(t.requested-6)<.001&&t.rate==50,"transverse rate adds throttle inside the tilt deadband");
   expect(!t.update(now,z(1),true,NAN),"nonfinite transverse rate rejected");
   expect(!t.update(now+100000,z(10),true),"control scheduler gap rejected");
+  t.config={20,1,60,1,100,1};
+  t.reset();
+  expect(t.updateTarget(now,10,0,true)&&t.requested==29,
+         "target-error throttle uses deadbanded tracking error");
+  expect(t.updateTarget(now+10000,10,-5,true)&&t.requested==24,
+         "negative error rate reduces thrust while converging");
+  expect(t.updateTarget(now+20000,10,5,true)&&t.requested==34,
+         "positive error rate adds thrust when tracking error grows");
+  expect(t.updateTarget(now+30000,10,-50,true)&&t.requested==0,
+         "strong convergence rate cannot command negative throttle");
   t.reset();expect(t.percent==0&&t.requested==0,"reset clears all throttle state");
   expect(!t.update(now,NAN,true),"nonfinite orientation rejected");
-  t.config.base=40;expect(!t.valid(),"base cannot exceed cap");t.config.base=0;t.config.ramp=0;expect(!t.valid(),"zero rate rejected");
+  t.config.maximum=30;t.config.base=40;expect(!t.valid(),"base cannot exceed cap");t.config.base=0;t.config.ramp=0;expect(!t.valid(),"zero rate rejected");
   for(int us=-100;us<=3000;us+=7){int out=limitServoUs(1,us);expect(out>=1130&&out<=1870,"final elevation PWM clamp always respects mechanical travel");}
   expect(GimbalPid::usToAngle(1130,1)>=85&&GimbalPid::usToAngle(1870,1)<=185,"rounded PWM endpoints stay within signed 50-degree boundary");
   GimbalConfig c={{10,0,0},{10,0,0},50,3,.03,180,1,1,3,50000};

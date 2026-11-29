@@ -170,7 +170,8 @@ class ThrustTorqueControl {
   GimbalPid::TravelSolution travelSolution(const GimbalConfig &g,float x,float y,float limit,float current) const {
     const float maxFraction=config_.maximumPct*.01f;
     const float axial=config_.fullTorqueNm*maxFraction*maxFraction;
-    return GimbalPid::selectTravel(x*g.signX,y*g.signY,current,g.azimuthZero,
+    const float thrustX=x*g.thrustSign,thrustY=y*g.thrustSign;
+    return GimbalPid::selectTravel(thrustX*g.signX,thrustY*g.signY,current,g.azimuthZero,
       GimbalPid::usToAngle(g.travel.low[0],0),GimbalPid::usToAngle(g.travel.high[0],0),
       axial*travelSine(g,limit,false),axial*travelSine(g,limit,true));
   }
@@ -179,7 +180,7 @@ class ThrustTorqueControl {
     const float base=config_.basePct*.01f;
     if (std::hypot(x,y)<config_.fullTorqueNm*base*base*std::sin(.15f*RAD)) return false;
     const float current=GimbalPid::usToAngle(azimuthUs,0);
-    const float direction=std::atan2(y*g.signY,x*g.signX)/RAD+g.azimuthZero;
+    const float direction=std::atan2(y*g.thrustSign*g.signY,x*g.thrustSign*g.signX)/RAD+g.azimuthZero;
     // 有符号俯仰使 180° 周期的方向等价；先检查连续跟随是否会越过机械端点。
     const float continuous=current+std::remainder(direction-current,180.f);
     if(!g.travel.calibrated)return continuous<-.01f || continuous>360.01f;
@@ -229,7 +230,8 @@ class ThrustTorqueControl {
                          int goal[2],float throttleCeiling,const TorqueEscStep *esc) {
     const float heading=(azimuth-g.azimuthZero)*RAD;
     const float basis[2]={std::cos(heading)*g.signX,std::sin(heading)*g.signY};
-    const float projection=x*basis[0]+y*basis[1];
+    const float thrustX=x*g.thrustSign,thrustY=y*g.thrustSign;
+    const float projection=thrustX*basis[0]+thrustY*basis[1];
     const float low=travelSine(g,limit,false);
     const float high=travelSine(g,limit,true);
     const float capacity=config_.fullTorqueNm*(projection<0?-low:high);
@@ -247,7 +249,7 @@ class ThrustTorqueControl {
     if (opposing)throttlePct=0;
     const float issuedFraction=(esc?esc->nextPercent(throttlePct):throttlePct)*.01f;
     const float usable=config_.fullTorqueNm*issuedFraction*issuedFraction*elevationSine;
-    for(int k=0;k<2;++k) allocatedNm[k]=usable*basis[k];
+    for(int k=0;k<2;++k) allocatedNm[k]=g.thrustSign*usable*basis[k];
     return goal[1]!=elUs || required>throttleCeiling || opposing ||
            (esc && esc->nextUs(throttlePct)!=esc->targetUs(throttlePct));
   }

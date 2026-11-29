@@ -36,10 +36,23 @@ int main(){
     }
   }
   expect(!buildUprightMount(gravity,mount,NAN)&&!buildUprightMount(gravity,mount,181),"invalid mounting yaw is rejected");
+  const float upright[3]={0,0,1};
+  const float tilts[4][3]={{-.259f,0,.966f},{.309f,0,.951f},{0,-.342f,.940f},{0,.208f,.978f}};
+  float tiltAxes[4][3],outward[3];
+  for(int direction=0;direction<4;++direction)
+    expect(guidedMountOutward(upright,tilts[direction],direction,tiltAxes[direction]),"each guided tilt has a valid magnitude");
+  expect(combineGuidedMountDirections(tiltAxes,outward)&&near(outward[0],1)&&near(outward[1],0)&&near(outward[2],0),
+         "four different tilt magnitudes reconstruct the same +X");
+  guidedMountOutward(upright,tilts[0],1,tiltAxes[1]);
+  expect(!combineGuidedMountDirections(tiltAxes,outward),"repeating +X for the -X capture is rejected");
+  guidedMountOutward(upright,tilts[1],1,tiltAxes[1]);
+  guidedMountOutward(upright,tilts[3],2,tiltAxes[2]);
+  guidedMountOutward(upright,tilts[2],3,tiltAxes[3]);
+  expect(!combineGuidedMountDirections(tiltAxes,outward),"swapping the Y pair contradicts the X pair");
   AttitudeMatrix r={{{0,-1,0},{1,0,0},{0,0,1}}};float x,y;
   expect(gimbalLean(r,x,y)&&near(x,0)&&near(y,0),"upright lean remains zero at arbitrary yaw");
   r={{{.8660254f,0,.5f},{0,1,0},{-.5f,0,.8660254f}}};
-  expect(gimbalLean(r,x,y)&&near(x,30,.001f)&&near(y,0),"tilt uses body vertical vector");
+  expect(gimbalLean(r,x,y)&&near(x,0)&&near(y,30,.001f),"physical X/Y labels are swapped at the tilt source");
   for(float angle : {-180.f,-120.f,-90.f,-60.1f,60.1f,90.f,120.f,180.f}){
     const float rad=angle*.0174532925199433f;
     r={{{std::cos(rad),0,std::sin(rad)},{0,1,0},{-std::sin(rad),0,std::cos(rad)}}};
@@ -76,6 +89,25 @@ int main(){
   pid.update(9000000,0,10,actual,target);
   expect(pid.update(9010000,0,10,actual,target)==GimbalPid::UPDATED&&target[0]>actual[0]&&target[1]<1500,
          "mirrored vector uses negative elevation while azimuth keeps rotating toward an equivalent solution");
+  {
+    GimbalPid targeted(config());
+    int at[2]={1500,1500},goal[2]={1500,1500};
+    expect(targeted.updateTargeted(1000000,10,-5,0,0,at,goal)==GimbalPid::WAITING,
+           "targeted control primes without a derivative kick");
+    expect(targeted.updateTargeted(1010000,10,-5,0,0,at,goal)==GimbalPid::UPDATED,
+           "targeted control updates both axes");
+    expect(near(targeted.x().terms().error,10)&&near(targeted.y().terms().error,-5),
+           "target tilt drives error as target minus physical X/Y measurement");
+    targeted.reset();
+    expect(targeted.updateTargeted(2000000,10,-5,10,-5,at,goal)==GimbalPid::WAITING,
+           "target-equal measurement primes at rest");
+    expect(targeted.updateTargeted(2010000,10,-5,10,-5,at,goal)==GimbalPid::UPDATED&&
+           near(targeted.x().terms().output,0)&&near(targeted.y().terms().output,0)&&
+           goal[0]==1500&&goal[1]==1500,
+           "reaching the requested X/Y tilt produces zero correction");
+    expect(targeted.updateTargeted(2020000,NAN,0,0,0,at,goal)==GimbalPid::INVALID,
+           "nonfinite target tilt is rejected");
+  }
   auto c=config();c.x.ki=.5f;GimbalPid integral(c);actual[0]=actual[1]=1500;
   for(int i=0;i<1000;++i){integral.update(1000000+10000*i,50,50,actual,target);for(int k=0;k<2;++k)actual[k]=target[k];}
   expect(std::fabs(integral.x().terms().i)<.3f&&std::fabs(integral.y().terms().i)<.3f,"vector saturation and slew inhibit integral windup");
@@ -84,12 +116,38 @@ int main(){
   // Check the PCB defaults through both startup and the running control path.
   c=config();c.azimuthZero=GIMBAL_AZIMUTH_ZERO_DEG;c.signX=GIMBAL_VECTOR_X_SIGN;c.signY=GIMBAL_VECTOR_Y_SIGN;c.stepUs=SERVO_SLEW_US_PER_TICK;
   float vx,vy;GimbalPid::initialVector(c,2,3,vx,vy);
-  expect(near(vx,-2)&&near(vy,3),"PCB Y correction reverses while X keeps its original direction");
+  expect(near(vx,-2)&&near(vy,3),"original per-axis servo signs remain after fixing the swapped axis labels");
+  auto suction=c;suction.thrustSign=-1;float intakeX,intakeY;
+  GimbalPid::initialVector(suction,2,3,intakeX,intakeY);
+  expect(near(intakeX,-vx)&&near(intakeY,-vy),"intake thrust mirrors the ordinary PID correction vector");
   GimbalPid pcbPid(c);actual[0]=actual[1]=1500;
   for(int i=0;i<500;++i){expect(pcbPid.update(1000000+10000*i,2,3,actual,target)!=GimbalPid::INVALID,"PCB direction update remains valid");for(int k=0;k<2;++k)actual[k]=target[k];}
   az=GimbalPid::usToAngle(actual[0],0);el=GimbalPid::usToAngle(actual[1],1);
   float direction=(az-c.azimuthZero)*.0174532925199433f;
   expect(near((el-135)*std::cos(direction),-2,.2f)&&near((el-135)*std::sin(direction),3,.2f),"running PWM maps to the same corrected X/Y vector as startup");
+  expect(GIMBAL_DISPLAY_X_SIGN==1&&GIMBAL_DISPLAY_Y_SIGN==1,
+         "Studio uses the swapped physical X/Y coordinate without another inversion");
+  {
+    // 竖直附近的小向量绕零旋转时保持方位；超过进入阈值后才重新选解。
+    auto balance=config();
+    balance.x={1,0,0};balance.y={1,0,0};
+    balance.travel={{1500,ELEVATION_MIN_US},{2500,ELEVATION_MAX_US},true};
+    GimbalPid held(balance);
+    int actualHeld[2]={GimbalPid::angleToUs(300,0),GimbalPid::angleToUs(135,1)};
+    int targetHeld[2]={actualHeld[0],actualHeld[1]};
+    held.update(1000000,0,0,actualHeld,targetHeld);
+    for(int tenth=0;tenth<360;tenth+=10) {
+      const float angle=tenth*.1f*.0174532925199433f;
+      held.update(1010000+uint64_t(tenth/10)*10000,.9f*std::cos(angle),.9f*std::sin(angle),actualHeld,targetHeld);
+      actualHeld[0]=targetHeld[0];actualHeld[1]=targetHeld[1];
+      expect(targetHeld[0]==GimbalPid::angleToUs(300,0),"small near-balance vectors hold azimuth");
+    }
+    held.update(1370000,1.2f,0,actualHeld,targetHeld);
+    expect(targetHeld[0]!=GimbalPid::angleToUs(300,0),"a vector above 1 degree engages direction tracking");
+    actualHeld[0]=targetHeld[0];actualHeld[1]=targetHeld[1];
+    held.update(1380000,.4f,0,actualHeld,targetHeld);
+    expect(targetHeld[0]==actualHeld[0],"the 0.5 degree release stops direction noise");
+  }
   {
     auto cfg=config();
     cfg.limit=50;cfg.stepUs=25;cfg.x={1,.01f,0};
